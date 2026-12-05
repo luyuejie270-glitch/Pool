@@ -22,7 +22,7 @@ try:
 except Exception:  # pragma: no cover
     Image = ImageDraw = ImageFont = None
 
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 SHAPE_RECT = "rect"
 SHAPE_ELLIPSE = "ellipse"
 SHAPE_POLY = "poly"
@@ -649,6 +649,231 @@ def _estimate_robot_area(cap, bg_gray, roi, mode, thr, pool_area, kern, n_frames
     return float(np.median(areas))
 
 
+def _smart_track(video_path, seed, n_frames, fps, pool_mask, progress, cancel,
+                 sensitivity=0.5, predict=True, p0=0.06, p1=0.72):
+    """智能外观跟踪（新算法，不改 0.5.4 经典算法）：
+    1) 用户在某一帧框住机器人，建立外观模型（HSV 直方图 + 灰度模板）；
+    2) 逐帧用外观相似度找候选（模板匹配 + 颜色反投影），按相似度打分；
+    3) α-β 滤波维护位置/速度，候选必须落在预测位置附近（门限）；
+    4) 低速轨迹（树叶/漂浮物）会被淘汰；长时间锁错会周期性全局重找并切换。
+    seed: {"frame": 帧号, "box": [x, y, w, h]}（原视频像素坐标）"""
+    info = video_info(video_path)
+    vw, vh = info["width"], info["height"]
+    frame_idx = int(seed.get("frame", 0))
+    box = seed.get("box", [])
+    if len(box) != 4:
+        raise RuntimeError("请先框选机器人（框住机器人本体）")
+    bx, by, bw, bh = [int(round(v)) for v in box]
+    if bw < 8 or bh < 8:
+        raise RuntimeError("框选的机器人区域太小，请重新框选")
+    det_scale = 1.0 if max(vw, vh) < 2560 else 0.5
+    stride = 2 if n_frames >= 1500 else 1
+    dw = int(round(vw * det_scale)); dh = int(round(vh * det_scale))
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("无法打开视频文件")
+    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(frame_idx, n_frames - 1)))
+    ok, seed_frame = cap.read()
+    cap.release()
+    if not ok or seed_frame is None:
+        raise RuntimeError("读取框选帧失败，请重新框选")
+    if det_scale != 1.0:
+        seed_frame = cv2.resize(seed_frame, (dw, dh), interpolation=cv2.INTER_AREA)
+        bx = int(round(bx * det_scale)); by = int(round(by * det_scale))
+        bw = max(8, int(round(bw * det_scale))); bh = max(8, int(round(bh * det_scale)))
+    bx = max(0, min(bx, dw - bw)); by = max(0, min(by, dh - bh))
+    crop = seed_frame[by:by + bh, bx:bx + bw]
+    gray_tpl = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if float(gray_tpl.std()) < 8.0:
+        raise RuntimeError("框选区域太平淡（可能框到水面），请重新框住机器人本体。")
+    hsv_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv_crop], [0, 1], None, [30, 32], [0, 180, 0, 256])
+    cv2.normalize(hist, hist, 0, 255, cv2.NORM_MINMAX)
+    area0 = float(bw * bh)
+    body_dia = math.sqrt(area0)
+
+    pool_det = pool_mask
+    if det_scale != 1.0:
+        pool_det = cv2.resize(pool_mask, (dw, dh), interpolation=cv2.INTER_NEAREST)
+    diag = math.hypot(dw, dh)
+    scales = (0.9, 1.0, 1.1)
+
+    def hist_score(hsv, cx, cy, w, h):
+        x1 = max(0, int(cx - w / 2)); y1 = max(0, int(cy - h / 2))
+        x2 = min(hsv.shape[1], int(cx + w / 2)); y2 = min(hsv.shape[0], int(cy + h / 2))
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return 0.0
+        hh = cv2.calcHist([hsv[y1:y2, x1:x2]], [0, 1], None, [30, 32], [0, 180, 0, 256])
+        if hh.sum() <= 0:
+            return 0.0
+        cv2.normalize(hh, hh, 0, 255, cv2.NORM_MINMAX)
+        return float(cv2.compareHist(hist, hh, cv2.HISTCMP_CORREL))
+
+    def cands_of(frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        out = []
+        # a) 模板匹配（多尺度，取局部峰值）
+        for sc in scales:
+            tw = max(8, int(round(bw * sc))); th = max(8, int(round(bh * sc)))
+            if tw >= gray.shape[1] or th >= gray.shape[0]:
+                continue
+            tpl = cv2.resize(gray_tpl, (tw, th))
+            res = cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED)
+            for _ in range(3):
+                _, mx, _, loc = cv2.minMaxLoc(res)
+                if mx < 0.28:
+                    break
+                cx = loc[0] + tw / 2.0; cy = loc[1] + th / 2.0
+                if 0 <= int(cy) < dh and 0 <= int(cx) < dw and pool_det[int(cy), int(cx)] > 0:
+                    hsc = hist_score(hsv, cx, cy, tw, th)
+                    size_pen = 1.0 - 0.35 * min(1.0, abs(math.log(max(1e-6, (tw * th) / area0))))
+                    score = (0.55 * hsc + 0.45 * float(mx)) * max(0.4, size_pen)
+                    out.append({"cx": cx, "cy": cy, "w": float(tw), "h": float(th),
+                                "area": float(tw * th), "score": score,
+                                "_dia": math.sqrt(max(1.0, tw * th))})
+                res[max(0, loc[1] - th // 2):loc[1] + th // 2 + 1,
+                    max(0, loc[0] - tw // 2):loc[0] + tw // 2 + 1] = -1
+        # b) 颜色反投影（补模板匹配漏掉的帧）
+        bp = cv2.calcBackProject([hsv], [0, 1], hist, [0, 180, 0, 256], 1)
+        bp = cv2.blur(bp, (9, 9))
+        _, mb = cv2.threshold(bp, 55, 255, cv2.THRESH_BINARY)
+        mb = cv2.morphologyEx(mb, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        cnts, _ = cv2.findContours(mb, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            a = cv2.contourArea(c)
+            if a < 0.35 * area0 or a > 3.0 * area0:
+                continue
+            x, y, w, h = cv2.boundingRect(c)
+            cx = x + w / 2.0; cy = y + h / 2.0
+            if not (0 <= int(cy) < dh and 0 <= int(cx) < dw and pool_det[int(cy), int(cx)] > 0):
+                continue
+            hsc = hist_score(hsv, cx, cy, w, h)
+            out.append({"cx": cx, "cy": cy, "w": float(w), "h": float(h),
+                        "area": float(a), "score": 0.6 * hsc,
+                        "_dia": math.sqrt(max(1.0, w * h))})
+        # 去重（距离 < 0.4*机身）
+        out.sort(key=lambda d: -d["score"])
+        kept = []
+        for c in out:
+            if all(math.hypot(c["cx"] - k["cx"], c["cy"] - k["cy"]) > 0.4 * body_dia for k in kept):
+                kept.append(c)
+        return kept[:6]
+
+    def to_orig(c):
+        inv = 1.0 / det_scale
+        d = dict(c)
+        d["cx"] *= inv; d["cy"] *= inv; d["w"] *= inv; d["h"] *= inv
+        d["area"] *= inv * inv
+        d["_dia"] = math.sqrt(max(1.0, d["w"] * d["h"]))
+        return d
+
+    dets_local = [None] * n_frames
+    st = None
+    pred_streak = 0
+    global_hits = 0
+    global_last = None
+    slow_ref = None
+    sampled = 0
+    cnt = 0
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("无法打开视频文件")
+    for k in range(n_frames):
+        if stride > 1 and (k % stride):
+            if not cap.grab():
+                break
+            continue
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if det_scale != 1.0:
+            frame = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
+        sampled += 1
+        cands = cands_of(frame)
+        cands_orig = [to_orig(c) for c in cands]
+        chosen = None
+        if st is not None:
+            px = st["x"] + st["vx"]; py = st["y"] + st["vy"]
+            gate = max(2.2 * st["_dia"], 0.10 * diag) * (1.35 ** min(pred_streak, 4))
+            gate = min(gate, 0.45 * diag)
+            near = [c for c in cands_orig
+                    if math.hypot(c["cx"] - px, c["cy"] - py) <= gate]
+            near = [c for c in near if c["score"] >= (0.45 if pred_streak < 4 else 0.32)]
+            if near:
+                chosen = max(near, key=lambda c: c["score"])
+        else:
+            if cands_orig:
+                best = max(cands_orig, key=lambda c: c["score"])
+                if best["score"] >= 0.30:
+                    chosen = best
+        if chosen is not None:
+            dets_local[k] = chosen
+            if st is None:
+                st = {"x": chosen["cx"], "y": chosen["cy"], "vx": 0.0, "vy": 0.0,
+                      "_dia": chosen["_dia"], "area": chosen["area"]}
+            else:
+                vmax = 0.16 * diag
+                nvx = 0.75 * st["vx"] + 0.25 * (chosen["cx"] - st["x"])
+                nvy = 0.75 * st["vy"] + 0.25 * (chosen["cy"] - st["y"])
+                st["vx"] = max(-vmax, min(vmax, nvx))
+                st["vy"] = max(-vmax, min(vmax, nvy))
+                st["x"] = chosen["cx"]; st["y"] = chosen["cy"]
+                st["_dia"] = 0.8 * st["_dia"] + 0.2 * chosen["_dia"]
+                st["area"] = chosen["area"]
+            pred_streak = 0
+            global_hits = 0
+            cnt += 1
+        else:
+            if st is not None and predict and pred_streak < 12:
+                dets_local[k] = {"cx": st["x"] + st["vx"] * (pred_streak + 1),
+                                 "cy": st["y"] + st["vy"] * (pred_streak + 1),
+                                 "w": st["_dia"], "h": st["_dia"], "area": st["area"],
+                                 "pred": True}
+                pred_streak += 1
+            elif st is not None:
+                st = None
+                pred_streak = 0
+
+        # 低速轨迹淘汰：跟了 40 个采样帧几乎没动 → 大概率是树叶/漂浮物
+        if st is not None:
+            if slow_ref is None:
+                slow_ref = (sampled, st["x"], st["y"])
+            elif sampled - slow_ref[0] >= 40:
+                moved = math.hypot(st["x"] - slow_ref[1], st["y"] - slow_ref[2])
+                if moved < 1.2 * st["_dia"]:
+                    st = None
+                    pred_streak = 0
+                slow_ref = (sampled, st["x"], st["y"]) if st is not None else None
+
+        # 周期性全局重找：出现高分且远离当前轨迹的目标，连续 2 次 → 切过去（防止锁死在错误目标上）
+        if st is not None and sampled % 25 == 0 and cands_orig:
+            best = max(cands_orig, key=lambda c: c["score"])
+            if best["score"] >= 0.95 and math.hypot(best["cx"] - st["x"], best["cy"] - st["y"]) > 2.5 * st["_dia"]:
+                if global_last is not None and math.hypot(best["cx"] - global_last[0], best["cy"] - global_last[1]) < 2.0 * st["_dia"]:
+                    global_hits += 1
+                else:
+                    global_hits = 1
+                global_last = (best["cx"], best["cy"])
+                if global_hits >= 2:
+                    st = {"x": best["cx"], "y": best["cy"], "vx": 0.0, "vy": 0.0,
+                          "_dia": best["_dia"], "area": best["area"]}
+                    global_hits = 0
+                    global_last = None
+                    slow_ref = None
+            else:
+                global_hits = 0
+                global_last = None
+
+        if sampled % 10 == 0:
+            _check_cancel(cancel)
+            _progress(progress, p0 + (p1 - p0) * k / max(1, n_frames),
+                      "外观跟踪… 第 %d/%d 帧" % (k, n_frames))
+    cap.release()
+    return dets_local, cnt
+
+
 def _template_track(video_path, seed, n_frames, fps, pool_mask, progress, cancel,
                     sensitivity=0.5, p0=0.05, p1=0.75):
     """手动框选一次机器人，之后用模板匹配逐帧跟踪（适合小目标/浅色/反光干扰大的机位）。
@@ -746,7 +971,7 @@ def _template_track(video_path, seed, n_frames, fps, pool_mask, progress, cancel
 
 
 def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area,
-                    kern, thr, target, progress, cancel, predict=True):
+                    kern, thr, target, progress, cancel, predict=True, anti_jump=False):
     """0.5.4 经典检测：降采样 + 单目标跟踪（尺寸先验 + 预测门限）。"""
     det_scale = 0.5 if max(vw, vh) >= 1600 else 1.0
     stride = 2 if (fps >= 25 and n_frames >= 600) else 1
@@ -810,6 +1035,12 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
         PRED_MAX = 12          # 最多连续外推多少个采样帧
         st = None              # α-β 滤波状态 {x, y, vx, vy, w, h, area}
         pred_streak = 0
+        jump_rejected = 0      # 被“单帧最大位移”限制拒绝的候选数
+        last_pos = None        # 最近一次确认的位置（丢失期间用于限制重捕距离）
+        lost = 0               # 连续丢失的采样帧数
+        step_hist = []         # 最近“确认帧之间的位移”记录（用于自适应判断合理步长）
+        LOST_WAIT = 20         # 丢失多少个采样帧后才允许远处重新捕获
+        pending = None         # 丢失期间的“候选重捕位置”，需要连续命中才确认
         for k in range(n_frames):
             if stride > 1 and (k % stride):
                 if not cap2.grab():
@@ -848,6 +1079,37 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
                         "area": st["area"]}
                 pred = {"cx": st["x"] + st["vx"], "cy": st["y"] + st["vy"]}
             chosen = _pick_candidate(cands, prev, gate, size_ref, pred)
+            if anti_jump and chosen is not None and st is None:
+                _dia0 = math.sqrt(max(1.0, chosen["w"] * chosen["h"]))
+                if last_pos is not None and lost < LOST_WAIT:
+                    # 刚丢失不久：机器人不会瞬移，远处候选不能直接当作重新捕获
+                    if math.hypot(chosen["cx"] - last_pos[0], chosen["cy"] - last_pos[1]) > max(
+                            2.2 * _dia0, 0.06 * math.hypot(vw, vh)):
+                        chosen = None
+                        jump_rejected += 1
+                elif last_pos is not None:
+                    # 丢失很久：允许远处出现，但必须连续两帧在同一位置附近才算确认
+                    if pending is not None and math.hypot(
+                            chosen["cx"] - pending[0], chosen["cy"] - pending[1]) <= 2.2 * _dia0:
+                        pending = None
+                    else:
+                        pending = (chosen["cx"], chosen["cy"])
+                        chosen = None
+                        jump_rejected += 1
+            if anti_jump and chosen is not None and st is not None:
+                # 机器人不会瞬移：候选离上一帧预测位置太远就丢弃（算漏检）
+                _dia = math.sqrt(max(1.0, st["w"] * st["h"]))
+                _jump = math.hypot(chosen["cx"] - (st["x"] + st["vx"]),
+                                   chosen["cy"] - (st["y"] + st["vy"]))
+                if len(step_hist) >= 5:
+                    _med = float(np.median(step_hist))
+                    _limit = max(1.8 * _dia, 2.2 * _med + 2.0 * _dia)
+                else:
+                    _limit = max(1.8 * _dia, 2.5 * math.hypot(st["vx"], st["vy"]))
+                _limit = min(_limit, 0.12 * math.hypot(vw, vh))   # 硬上限：不允许大跨度跳变
+                if _jump > _limit:
+                    chosen = None
+                    jump_rejected += 1
             if chosen is not None:
                 dets_local[k] = chosen
                 if st is None:
@@ -863,6 +1125,13 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
                     size_ref.pop(0)
                 cnt += 1
                 misses = 0
+                lost = 0
+                if last_pos is not None:
+                    step_hist.append(math.hypot(chosen["cx"] - last_pos[0],
+                                                chosen["cy"] - last_pos[1]))
+                    if len(step_hist) > 60:
+                        step_hist.pop(0)
+                last_pos = (chosen["cx"], chosen["cy"])
                 pred_streak = 0
             else:
                 misses += 1
@@ -876,13 +1145,16 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
                 elif misses >= 30 or (predict and pred_streak >= PRED_MAX):
                     st = None
                     pred_streak = 0
+            if st is None and chosen is None:
+                lost += 1
             if k % 10 == 0:
                 _check_cancel(cancel)
                 _progress(progress, p0 + (p1 - p0) * k / max(1, n_frames),
                           "检测机器人… 第 %d/%d 帧" % (k, n_frames))
         cap2.release()
-        return dets_local, cnt
+        return dets_local, cnt, jump_rejected
 
+    _jr = 0
     shell_mode = target in ("white", "black", "white_shell", "black_shell")
     size_hint = None
     if not shell_mode:
@@ -896,27 +1168,29 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
 
     if target == "auto":
         _progress(progress, 0.06, "检测机器人（通用暗色）…")
-        dets, detected = run_track_pass("dark", 0.06, 0.50, size_hint)
+        dets, detected, _jr = run_track_pass("dark", 0.06, 0.50, size_hint)
         if detected < 0.25 * n_frames:
             _progress(progress, 0.06, "尝试白色机器人特征识别…")
-            dets2, detected2 = run_track_pass("white", 0.08, 0.55, None)
+            dets2, detected2, _jr2 = run_track_pass("white", 0.08, 0.55, None)
             if detected2 > detected:
-                dets, detected = dets2, detected2
+                dets, detected, _jr = dets2, detected2, _jr2
         if detected < 0.25 * n_frames:
             _progress(progress, 0.06, "尝试黑色机器人特征识别…")
-            dets3, detected3 = run_track_pass("black", 0.10, 0.60, None)
+            dets3, detected3, _jr3 = run_track_pass("black", 0.10, 0.60, None)
             if detected3 > detected:
-                dets, detected = dets3, detected3
+                dets, detected, _jr = dets3, detected3, _jr3
     elif target in ("white", "white_shell"):
         _progress(progress, 0.06, "白色机器人特征识别…")
-        dets, detected = run_track_pass("white", 0.06, 0.60, None)
+        dets, detected, _jr = run_track_pass("white", 0.06, 0.60, None)
         warnings.append("已使用白色机器人特征识别（白壳+深色滤网+蓝色毛刷）。")
     elif target in ("black", "black_shell"):
         _progress(progress, 0.06, "黑色机器人特征识别…")
-        dets, detected = run_track_pass("black", 0.06, 0.60, None)
+        dets, detected, _jr = run_track_pass("black", 0.06, 0.60, None)
         warnings.append("已使用黑色机器人特征识别（黑壳+白边）。")
     else:
-        dets, detected = run_track_pass(target, 0.06, 0.60, size_hint)
+        dets, detected, _jr = run_track_pass(target, 0.06, 0.60, size_hint)
+    if _jr > 0:
+        warnings.append("已启用单帧最大位移限制：拒绝了 %d 个“瞬移”候选（防轨迹突然跳到远处）。" % _jr)
     return dets, detected, det_scale, stride, warnings
 
 
@@ -1563,9 +1837,173 @@ def _render_overlay(video_path, dets, n_frames, fps, vw, vh, calib, curve,
     return ov_path
 
 
+class SemiAutoTracker:
+    """半自动模式后台跟踪器（算法：0.5.4 经典单目标）。
+
+    用法：
+        t = SemiAutoTracker(video_path, calib, target="dark", sensitivity=0.5)
+        box = t.suggest_box(frame_idx, cx, cy)      # 点一下，自动给尺寸（可手动改）
+        dets, stop_k, reason = t.track_forward(frame_idx, box)  # 跟到丢失为止
+        # 用户标注后继续：t.track_forward(stop_k, new_box)  ...
+        # 最后把各段 dets 合并（后段覆盖前段同帧）交给 core.analyze(..., dets_override=dets)
+    """
+
+    def __init__(self, video_path, calib, target="dark", sensitivity=0.5):
+        info = video_info(video_path)
+        self.video_path = video_path
+        self.info = info
+        self.vw, self.vh = info["width"], info["height"]
+        self.n_frames = int(info["frames"])
+        self.fps = info["fps"] or 25.0
+        self.calib = calib
+        self.mask = build_pool_mask(calib.shape, (self.vw, self.vh), calib)
+        ys, xs = np.where(self.mask > 0)
+        bw = int(xs.max() - xs.min() + 1)
+        bh = int(ys.max() - ys.min() + 1)
+        pad = max(12, int(0.01 * math.hypot(self.vw, self.vh)), int(0.10 * min(bw, bh)))
+        self.roi = cv2.dilate(self.mask, np.ones((pad * 2 + 1, pad * 2 + 1), np.uint8))
+        s = min(self.vw, self.vh) / 1080.0
+        self.kern = {
+            "open": np.ones((_odd(5 * max(s, 0.5)), _odd(5 * max(s, 0.5))), np.uint8),
+            "close": np.ones((_odd(25 * max(s, 0.5)), _odd(25 * max(s, 0.5))), np.uint8),
+        }
+        self.sens = min(1.0, max(0.0, float(sensitivity)))
+        self.thr = int(round(28 - 26 * self.sens))
+        self.target = target if target in ("dark", "bright") else "dark"
+        self.alt_target = "bright" if self.target == "dark" else "dark"
+        self.pool_area = int(np.count_nonzero(self.mask))
+        self.gate = 0.15 * math.hypot(self.vw, self.vh)
+        self._bg = None
+        self._cap = None
+
+    # ---------------- 基础工具 ----------------
+    def frame(self, k):
+        return probe_frame(self.video_path, int(max(0, min(k, self.n_frames - 1))))
+
+    def _background(self):
+        if self._bg is None:
+            cap = cv2.VideoCapture(self.video_path)
+            n_bg = int(min(61, max(9, self.n_frames)))
+            idxs = np.linspace(0, max(0, self.n_frames - 1), n_bg).astype(int)
+            frames = []
+            for i in idxs:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
+                ok, fr = cap.read()
+                if ok and fr is not None:
+                    frames.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+            cap.release()
+            self._bg = np.median(np.stack(frames), axis=0).astype(np.uint8) if frames else None
+        return self._bg
+
+    def _cands(self, k, mode=None):
+        bg = self._background()
+        if bg is None:
+            return []
+        gray = cv2.cvtColor(self.frame(k), cv2.COLOR_BGR2GRAY)
+        out = _detect_candidates(gray, bg, self.roi, mode or self.target, self.thr,
+                                 self.pool_area, self.kern, amin_floor=80,
+                                 keep_mask=self.mask)
+        if not out:
+            out = _detect_candidates(gray, bg, self.roi, self.alt_target, self.thr,
+                                     self.pool_area, self.kern, amin_floor=80,
+                                     keep_mask=self.mask)
+        return out
+
+    # ---------------- 对外接口 ----------------
+    def suggest_box(self, frame_idx, cx, cy, radius=None):
+        """用户在画面上点/画一个位置，返回 {box:[x,y,w,h], auto:bool}。
+        优先就近吸附到自动检测到的候选（尺寸=检测框），没有候选时用默认尺寸。"""
+        cands = self._cands(frame_idx)
+        if radius is None:
+            radius = 0.10 * math.hypot(self.vw, self.vh)
+        near = [c for c in cands
+                if math.hypot(c["cx"] - cx, c["cy"] - cy) <= radius]
+        if near:
+            c = min(near, key=lambda c: math.hypot(c["cx"] - cx, c["cy"] - cy))
+            return {"box": [c["cx"] - c["w"] / 2.0, c["cy"] - c["h"] / 2.0,
+                            c["w"], c["h"]], "auto": True}
+        d = max(24.0, 0.055 * min(self.vw, self.vh))
+        return {"box": [cx - d / 2.0, cy - d / 2.0, d, d], "auto": False}
+
+    def _pick(self, cands, prev, vel, size_ref, gate):
+        pred = None
+        if prev is not None and vel is not None:
+            pred = {"cx": prev[0] + vel[0], "cy": prev[1] + vel[1]}
+        if size_ref and len(size_ref) >= 5:
+            med = float(np.median(size_ref))
+            cands = [c for c in cands if 0.2 * med <= c["area"] <= 3.5 * med]
+        if prev is None:
+            return cands[0] if cands else None
+        tgt = pred if pred is not None else {"cx": prev[0], "cy": prev[1]}
+        near = [c for c in cands
+                if math.hypot(c["cx"] - tgt["cx"], c["cy"] - tgt["cy"]) <= gate]
+        if not near:
+            return None
+        return min(near, key=lambda c: math.hypot(c["cx"] - tgt["cx"], c["cy"] - tgt["cy"]))
+
+    def detect_near(self, frame_idx, box):
+        """在给定框附近找一次检测结果（用于“校准/吸附”按钮）。"""
+        cx = box[0] + box[2] / 2.0
+        cy = box[1] + box[3] / 2.0
+        return self.suggest_box(frame_idx, cx, cy, radius=max(box[2], box[3]) * 1.5)
+
+    def track_forward(self, frame_idx, box, miss_limit=10, max_frames=None):
+        """从 frame_idx 和 box 开始逐帧跟踪，直到丢失（或到达视频末尾）。
+        返回 (dets, stop_k, reason)：dets 是 {帧号: dict}，reason 为 "lost" / "end"。"""
+        k0 = int(max(0, min(frame_idx, self.n_frames - 1)))
+        bw = max(8.0, float(box[2])); bh = max(8.0, float(box[3]))
+        size_ref = [bw * bh] * 8
+        dets = {}
+        prev = None
+        vel = None
+        misses = 0
+        limit = self.n_frames if max_frames is None else min(self.n_frames, k0 + int(max_frames))
+        bg = self._background()
+        if bg is None:
+            raise RuntimeError("无法读取视频背景")
+        cap = cv2.VideoCapture(self.video_path)
+        if not cap.isOpened():
+            raise RuntimeError("无法打开视频文件")
+        cap.set(cv2.CAP_PROP_POS_FRAMES, k0)
+        k = k0
+        while k < limit:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            cands = _detect_candidates(gray, bg, self.roi, self.target, self.thr,
+                                       self.pool_area, self.kern, amin_floor=80,
+                                       keep_mask=self.mask)
+            if not cands:
+                cands = _detect_candidates(gray, bg, self.roi, self.alt_target, self.thr,
+                                           self.pool_area, self.kern, amin_floor=80,
+                                           keep_mask=self.mask)
+            chosen = self._pick(cands, prev, vel, size_ref, self.gate)
+            if chosen is None:
+                misses += 1
+                if misses >= miss_limit:
+                    break
+                k += 1
+                continue
+            misses = 0
+            if prev is not None:
+                vel = (chosen["cx"] - prev[0], chosen["cy"] - prev[1])
+            prev = (chosen["cx"], chosen["cy"])
+            dets[k] = {"cx": chosen["cx"], "cy": chosen["cy"],
+                       "w": chosen["w"], "h": chosen["h"], "area": chosen["area"]}
+            size_ref.append(chosen["area"])
+            if len(size_ref) > 60:
+                size_ref.pop(0)
+            k += 1
+        cap.release()
+        reason = "end" if k >= limit else "lost"
+        return dets, k, reason
+
+
 def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
             progress=None, cancel=None, overlay_width=1280, make_video=True,
-            start_time=None, speed_factor=1.0, seed=None, tracker="classic", predict=True):
+            start_time=None, speed_factor=1.0, seed=None, tracker="classic", predict=True,
+            anti_jump=False, dets_override=None):
     if target not in ("auto", "dark", "bright", "white", "black", "white_shell", "black_shell"):
         raise ValueError("未知目标类型：%s" % target)
     if not os.path.isfile(video_path):
@@ -1613,7 +2051,36 @@ def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
 
     det_scale = 0.5 if max(vw, vh) >= 2560 else 1.0
     stride = 2 if n_frames >= 1500 else 1
-    if seed:
+    if dets_override is not None:
+        # 半自动模式：直接用人工确认过的轨迹，跳过自动检测
+        dets = [None] * n_frames
+        for k, d in enumerate(dets_override[:n_frames]):
+            if d:
+                dets[k] = dict(d)
+        detected = sum(1 for d in dets if d is not None)
+        det_scale = 1.0
+        stride = 1
+        warnings = []
+        warnings.append("半自动模式：使用人工确认/修正后的轨迹（共 %d 帧）。" % detected)
+        if start_time and start_sec is None:
+            warnings.append("起始时间格式不正确（应为 HH:MM:SS），曲线图按相对时间显示。")
+    elif tracker == "smart":
+        # 智能外观跟踪（新算法）：需要先用框选机器人建立外观模型
+        if not seed:
+            raise RuntimeError("智能外观跟踪需要先点「框选机器人…」框住机器人（选机器人清晰的一帧）。")
+        warnings = []
+        if start_time and start_sec is None:
+            warnings.append("起始时间格式不正确（应为 HH:MM:SS），曲线图按相对时间显示。")
+        _progress(progress, 0.05, "建立外观模型…")
+        dets, detected = _smart_track(video_path, seed, n_frames, fps, pool_mask,
+                                      progress, cancel, sensitivity=sens,
+                                      predict=predict, p0=0.08, p1=0.66)
+        detected = sum(1 for d in dets if d is not None)
+        warnings.append("已使用智能外观跟踪（第 %d 帧框选建立外观模型）。"
+                        % int(seed.get("frame", 0)))
+        if detected < 5:
+            raise RuntimeError("外观跟踪没有跟上机器人：请换一帧更清晰的机器人重新框选。")
+    elif seed:
         # 手动框选模式：用模板跟踪（适合小目标/浅色/反光干扰大的机位）
         warnings = []
         if start_time and start_sec is None:
@@ -1631,8 +2098,10 @@ def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
             warnings.append("起始时间格式不正确（应为 HH:MM:SS），曲线图按相对时间显示。")
         dets, detected, det_scale, stride, _w = _detect_classic(
             video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area, kern, thr,
-            target, progress, cancel, predict=predict)
+            target, progress, cancel, predict=predict, anti_jump=anti_jump)
         warnings.extend(_w)
+        if anti_jump:
+            warnings.append("已启用防瞬移限制（单帧位移上限 + 丢失期重捕限制）。")
         if predict and any(d is not None and d.get("pred") for d in dets):
             warnings.append("已启用缺帧预测：识别不清时按之前速度外推（预测段不计入覆盖率）。")
         if detected < 5:
