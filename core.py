@@ -22,7 +22,7 @@ try:
 except Exception:  # pragma: no cover
     Image = ImageDraw = ImageFont = None
 
-VERSION = "0.7.3"
+VERSION = "0.8.0"
 SHAPE_RECT = "rect"
 SHAPE_ELLIPSE = "ellipse"
 SHAPE_POLY = "poly"
@@ -488,12 +488,12 @@ def auto_calibrate(path, shape=SHAPE_RECT):
 
 # ---------------------------------------------------------------- 检测
 def _detect_candidates(gray, bg_gray, roi, mode, thr, pool_area, kern,
-                       amin_ratio=MIN_DET_RATIO, amax_ratio=MAX_DET_RATIO):
+                       amin_ratio=MIN_DET_RATIO, amax_ratio=MAX_DET_RATIO, amin_floor=24):
     diff = cv2.absdiff(gray, bg_gray)
     base = ((diff > thr) & (roi > 0)).astype(np.uint8) * 255
     cond = (gray < 115) if mode != "bright" else (gray > 190)
     conds = [cond]
-    amin = max(24, int(pool_area * amin_ratio))
+    amin = max(amin_floor, int(pool_area * amin_ratio))
     amax = max(amin * 6, int(pool_area * amax_ratio))
     out = []
     for cond in conds:
@@ -640,6 +640,132 @@ def _template_track(video_path, seed, n_frames, fps, pool_mask, progress, cancel
                       "模板跟踪机器人… 第 %d/%d 帧" % (k, n_frames))
     cap.release()
     return dets
+
+
+def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area,
+                    kern, thr, target, progress, cancel):
+    """0.5.4 经典检测：降采样 + 单目标跟踪（尺寸先验 + 预测门限）。"""
+    det_scale = 0.5 if max(vw, vh) >= 1600 else 1.0
+    stride = 2 if (fps >= 25 and n_frames >= 600) else 1
+    dw = int(round(vw * det_scale)); dh = int(round(vh * det_scale))
+    if det_scale != 1.0:
+        roi_det = cv2.resize(roi, (dw, dh), interpolation=cv2.INTER_NEAREST)
+        pool_det = cv2.resize(pool_mask, (dw, dh), interpolation=cv2.INTER_NEAREST)
+        pool_area_det = int(np.count_nonzero(pool_det))
+        s2 = min(dw, dh) / 1080.0
+        kern_det = {
+            "open": np.ones((_odd(5 * max(s2, 0.5)), _odd(5 * max(s2, 0.5))), np.uint8),
+            "close": np.ones((_odd(25 * max(s2, 0.5)), _odd(25 * max(s2, 0.5))), np.uint8),
+        }
+    else:
+        roi_det, pool_area_det, kern_det = roi, pool_area, kern
+
+    warnings = []
+    if det_scale != 1.0 or stride > 1:
+        warnings.append("经典检测：分辨率 ×%.2f、隔 %d 帧检测（与 0.5.4 相同）。"
+                        % (det_scale, stride))
+
+    _progress(progress, 0.0, "读取视频背景…")
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("无法打开视频文件")
+    n_bg = int(min(61, max(9, n_frames)))
+    idxs = np.linspace(0, max(0, n_frames - 1), n_bg).astype(int)
+    frames_bg = []
+    for i in idxs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
+        ok, fr = cap.read()
+        if ok and fr is not None:
+            if det_scale != 1.0:
+                fr = cv2.resize(fr, (dw, dh), interpolation=cv2.INTER_AREA)
+            frames_bg.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+    cap.release()
+    if not frames_bg:
+        raise RuntimeError("无法读取视频帧")
+    bg_gray = np.median(np.stack(frames_bg), axis=0).astype(np.uint8)
+    gate = 0.15 * math.hypot(vw, vh)
+
+    def run_track_pass(mode, p0=0.05, p1=0.60, size_hint=None):
+        cap2 = cv2.VideoCapture(video_path)
+        if not cap2.isOpened():
+            raise RuntimeError("无法打开视频文件")
+        dets_local = [None] * n_frames
+        prev, prev2 = None, None
+        size_ref = [size_hint] * 8 if size_hint else []
+        misses = 0
+        cnt = 0
+        for k in range(n_frames):
+            if stride > 1 and (k % stride):
+                if not cap2.grab():
+                    break
+                if k % 30 == 0:
+                    _progress(progress, p0 + (p1 - p0) * k / max(1, n_frames),
+                              "检测机器人… 第 %d/%d 帧" % (k, n_frames))
+                continue
+            ok, frame = cap2.read()
+            if not ok:
+                break
+            if det_scale != 1.0:
+                frame = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            cands = _detect_candidates(gray, bg_gray, roi_det, mode, thr, pool_area_det,
+                                       kern_det, amin_floor=80)
+            if det_scale != 1.0:
+                inv = 1.0 / det_scale
+                for c in cands:
+                    c["cx"] *= inv; c["cy"] *= inv
+                    c["w"] *= inv; c["h"] *= inv
+                    c["area"] *= inv * inv
+                    c["_dia"] = math.sqrt(max(1.0, c["w"] * c["h"]))
+            pred = None
+            if prev is not None:
+                if prev2 is not None:
+                    pred = {"cx": 2 * prev["cx"] - prev2["cx"],
+                            "cy": 2 * prev["cy"] - prev2["cy"]}
+                else:
+                    pred = prev
+            chosen = _pick_candidate(cands, prev, gate, size_ref, pred)
+            if chosen is not None:
+                dets_local[k] = chosen
+                prev2, prev = prev, chosen
+                size_ref.append(chosen["area"])
+                if len(size_ref) > 60:
+                    size_ref.pop(0)
+                cnt += 1
+                misses = 0
+            else:
+                misses += 1
+                if misses >= 30:
+                    prev, prev2 = None, None
+            if k % 10 == 0:
+                _check_cancel(cancel)
+                _progress(progress, p0 + (p1 - p0) * k / max(1, n_frames),
+                          "检测机器人… 第 %d/%d 帧" % (k, n_frames))
+        cap2.release()
+        return dets_local, cnt
+
+    _progress(progress, 0.04, "估计机器人尺寸…")
+    cap_hint = cv2.VideoCapture(video_path)
+    hint_mode = "dark" if target in ("auto", "dark") else "bright"
+    size_hint = _estimate_robot_area(cap_hint, bg_gray, roi_det, hint_mode, thr,
+                                     pool_area_det, kern_det, n_frames, det_scale=det_scale)
+    cap_hint.release()
+
+    if target == "auto":
+        _progress(progress, 0.06, "检测机器人（暗色目标）…")
+        dets, detected = run_track_pass("dark", 0.06, 0.55, size_hint)
+        if detected < 0.25 * n_frames:
+            _progress(progress, 0.06, "暗色目标较少，尝试亮色目标…")
+            cap_hint2 = cv2.VideoCapture(video_path)
+            hint2 = _estimate_robot_area(cap_hint2, bg_gray, roi_det, "bright", thr,
+                                         pool_area_det, kern_det, n_frames, det_scale=det_scale)
+            cap_hint2.release()
+            dets2, detected2 = run_track_pass("bright", 0.10, 0.60, hint2)
+            if detected2 > detected:
+                dets, detected = dets2, detected2
+    else:
+        dets, detected = run_track_pass(target, 0.06, 0.60, size_hint)
+    return dets, detected, det_scale, stride, warnings
 
 
 def _gather_candidates(video_path, bg_gray, roi, modes, thr, pool_area, kern,
@@ -1273,7 +1399,7 @@ def _render_overlay(video_path, dets, n_frames, fps, vw, vh, calib, curve,
 
 def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
             progress=None, cancel=None, overlay_width=1280, make_video=True,
-            start_time=None, speed_factor=1.0, seed=None):
+            start_time=None, speed_factor=1.0, seed=None, tracker="classic"):
     if target not in ("auto", "dark", "bright"):
         raise ValueError("未知目标类型：%s" % target)
     if not os.path.isfile(video_path):
@@ -1333,6 +1459,16 @@ def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
         warnings.append("已使用手动框选模板跟踪（第 %d 帧框选）。" % int(seed.get("frame", 0)))
         if detected < 5:
             raise RuntimeError("模板跟踪没有跟上机器人：请重新框选（框住机器人本体、选机器人清晰的一帧）。")
+    elif tracker == "classic":
+        warnings = []
+        if start_time and start_sec is None:
+            warnings.append("起始时间格式不正确（应为 HH:MM:SS），曲线图按相对时间显示。")
+        dets, detected, det_scale, stride, _w = _detect_classic(
+            video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area, kern, thr,
+            target, progress, cancel)
+        warnings.extend(_w)
+        if detected < 5:
+            raise RuntimeError("未检测到机器人。可调高灵敏度、切换目标类型，或检查池面标定是否准确。")
     else:
         # 检测分辨率：只有 2K/4K 画面才降采样；1080p 保持全分辨率（小目标需要）
         dw = int(round(vw * det_scale)); dh = int(round(vh * det_scale))
