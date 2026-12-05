@@ -22,7 +22,7 @@ try:
 except Exception:  # pragma: no cover
     Image = ImageDraw = ImageFont = None
 
-VERSION = "0.8.0"
+VERSION = "0.8.2"
 SHAPE_RECT = "rect"
 SHAPE_ELLIPSE = "ellipse"
 SHAPE_POLY = "poly"
@@ -488,7 +488,8 @@ def auto_calibrate(path, shape=SHAPE_RECT):
 
 # ---------------------------------------------------------------- 检测
 def _detect_candidates(gray, bg_gray, roi, mode, thr, pool_area, kern,
-                       amin_ratio=MIN_DET_RATIO, amax_ratio=MAX_DET_RATIO, amin_floor=24):
+                       amin_ratio=MIN_DET_RATIO, amax_ratio=MAX_DET_RATIO, amin_floor=24,
+                       keep_mask=None):
     diff = cv2.absdiff(gray, bg_gray)
     base = ((diff > thr) & (roi > 0)).astype(np.uint8) * 255
     cond = (gray < 115) if mode != "bright" else (gray > 190)
@@ -519,12 +520,21 @@ def _detect_candidates(gray, bg_gray, roi, mode, thr, pool_area, kern,
             out.append({"cx": x + w / 2.0, "cy": y + h / 2.0, "w": float(w),
                         "h": float(h), "area": float(a), "fill": float(fill),
                         "_dia": dia})
+    if keep_mask is not None and out:
+        mh, mw = keep_mask.shape[:2]
+        kept = []
+        for c in out:
+            # 目标中心必须在“标定池面（外扩 2%）”内部
+            x = int(round(c["cx"])); y = int(round(c["cy"]))
+            if 0 <= x < mw and 0 <= y < mh and keep_mask[y, x] > 0:
+                kept.append(c)
+        out = kept
     out.sort(key=lambda d: -d["area"])
     return out
 
 
 def _estimate_robot_area(cap, bg_gray, roi, mode, thr, pool_area, kern, n_frames,
-                         samples=25, det_scale=1.0):
+                         samples=25, det_scale=1.0, keep_mask=None):
     """抽样若干帧，用每帧最大候选的面积中位数估计机器人大小（机器人通常是最大的运动目标）"""
     areas = []
     idxs = np.linspace(0, max(0, n_frames - 1), max(6, int(samples))).astype(int)
@@ -537,7 +547,8 @@ def _estimate_robot_area(cap, bg_gray, roi, mode, thr, pool_area, kern, n_frames
             frame = cv2.resize(frame, (bg_gray.shape[1], bg_gray.shape[0]),
                                interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        cands = _detect_candidates(gray, bg_gray, roi, mode, thr, pool_area, kern)
+        cands = _detect_candidates(gray, bg_gray, roi, mode, thr, pool_area, kern,
+                                   keep_mask=keep_mask)
         if cands:
             areas.append(cands[0]["area"])
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -660,10 +671,21 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
     else:
         roi_det, pool_area_det, kern_det = roi, pool_area, kern
 
+    # 只识别标定池面内的目标：目标中心必须严格落在标定池面内（不外扩）
+    keep_mask = None
+    try:
+        if det_scale != 1.0:
+            keep_mask = cv2.resize(pool_mask, (dw, dh), interpolation=cv2.INTER_NEAREST)
+        else:
+            keep_mask = pool_mask
+    except Exception:
+        keep_mask = None
+
     warnings = []
     if det_scale != 1.0 or stride > 1:
         warnings.append("经典检测：分辨率 ×%.2f、隔 %d 帧检测（与 0.5.4 相同）。"
                         % (det_scale, stride))
+    warnings.append("只识别标定池面内的目标（严格：中心必须在标定框内）。")
 
     _progress(progress, 0.0, "读取视频背景…")
     cap = cv2.VideoCapture(video_path)
@@ -709,7 +731,7 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
                 frame = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             cands = _detect_candidates(gray, bg_gray, roi_det, mode, thr, pool_area_det,
-                                       kern_det, amin_floor=80)
+                                       kern_det, amin_floor=80, keep_mask=keep_mask)
             if det_scale != 1.0:
                 inv = 1.0 / det_scale
                 for c in cands:
@@ -748,7 +770,8 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
     cap_hint = cv2.VideoCapture(video_path)
     hint_mode = "dark" if target in ("auto", "dark") else "bright"
     size_hint = _estimate_robot_area(cap_hint, bg_gray, roi_det, hint_mode, thr,
-                                     pool_area_det, kern_det, n_frames, det_scale=det_scale)
+                                     pool_area_det, kern_det, n_frames, det_scale=det_scale,
+                                     keep_mask=keep_mask)
     cap_hint.release()
 
     if target == "auto":
@@ -758,7 +781,8 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
             _progress(progress, 0.06, "暗色目标较少，尝试亮色目标…")
             cap_hint2 = cv2.VideoCapture(video_path)
             hint2 = _estimate_robot_area(cap_hint2, bg_gray, roi_det, "bright", thr,
-                                         pool_area_det, kern_det, n_frames, det_scale=det_scale)
+                                         pool_area_det, kern_det, n_frames, det_scale=det_scale,
+                                         keep_mask=keep_mask)
             cap_hint2.release()
             dets2, detected2 = run_track_pass("bright", 0.10, 0.60, hint2)
             if detected2 > detected:
