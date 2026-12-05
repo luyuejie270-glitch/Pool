@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""泳池机器人覆盖率分析 v0.8.2 —— Tkinter 桌面界面。
+"""泳池机器人覆盖率分析 v0.9.0 —— Tkinter 桌面界面。
 
 分析算法在 core.py（接口契约见 INTERFACE.md）。本模块遵守两条硬约束：
 
@@ -32,7 +32,7 @@ try:  # 缺少 core.py 时也允许 import 成功，main() 会给出中文提示
 except Exception:  # pragma: no cover - 仅在文件缺失/依赖损坏时触发
     core = None
 
-APP_TITLE = "泳池机器人覆盖率分析 v0.8.2"
+APP_TITLE = "泳池机器人覆盖率分析 v0.9.0"
 MIN_WINDOW_WIDTH = 900
 MIN_WINDOW_HEIGHT = 680
 
@@ -60,8 +60,11 @@ OVERLAY_CHOICES = (
 )
 OVERLAY_MAP = dict(OVERLAY_CHOICES)
 
-TARGET_LABELS = ("自动", "暗色机器人", "亮色机器人")
-TARGET_MAP = {"自动": "auto", "暗色机器人": "dark", "亮色机器人": "bright"}
+TARGET_LABELS = ("自动", "白色机器人（白壳+深色滤网）", "黑色机器人（黑壳+白边）")
+TARGET_MAP = {"自动": "auto",
+              "白色机器人（白壳+深色滤网）": "white",
+              "黑色机器人（黑壳+白边）": "black"}
+TARGET_LABELS = ("自动", "白色机器人（白壳+深色滤网）", "黑色机器人（黑壳+白边）")
 TRACKER_LABELS = ("经典（0.5.4，推荐）", "多轨迹（0.7，小目标/抗反光）")
 TRACKER_MAP = {TRACKER_LABELS[0]: "classic", TRACKER_LABELS[1]: "multi"}
 
@@ -1580,7 +1583,7 @@ class PoolCoverageApp:
         ttk.Label(param_box, text="目标类型：").grid(row=0, column=0, sticky="w")
         self.var_target = tk.StringVar(value=TARGET_LABELS[0])
         self.combo_target = ttk.Combobox(param_box, textvariable=self.var_target,
-                                         values=TARGET_LABELS, state="readonly", width=13)
+                                         values=TARGET_LABELS, state="readonly", width=24)
         self.combo_target.grid(row=0, column=1, sticky="w", padx=(0, 18))
         ttk.Label(param_box, text="灵敏度：").grid(row=0, column=2, sticky="w")
         self.var_sensitivity = tk.DoubleVar(value=0.5)
@@ -1662,6 +1665,16 @@ class PoolCoverageApp:
         ttk.Label(param_box,
                   text="经典=0.5.4 算法（已验证效果好）；多轨迹=抗反光但可能选错目标",
                   style="Hint.TLabel").grid(row=7, column=3, columnspan=3, sticky="w",
+                                            pady=(6, 0))
+
+        self.var_predict = tk.BooleanVar(value=True)
+        self.chk_predict = ttk.Checkbutton(
+            param_box, text="缺帧预测补全（按之前速度外推，减少轨迹乱跳）",
+            variable=self.var_predict)
+        self.chk_predict.grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(param_box,
+                  text="机器人被水波/反光遮住时用预测位置连线；预测段不计入覆盖率。",
+                  style="Hint.TLabel").grid(row=8, column=3, columnspan=3, sticky="w",
                                             pady=(6, 0))
         row += 1
 
@@ -2173,6 +2186,7 @@ class PoolCoverageApp:
             return
         target = TARGET_MAP.get(self.var_target.get(), "auto")
         tracker = TRACKER_MAP.get(self.var_tracker.get(), "classic")
+        predict = bool(self.var_predict.get())
         try:
             sensitivity = min(1.0, max(0.0, float(self.var_sensitivity.get())))
         except (tk.TclError, ValueError):
@@ -2231,7 +2245,8 @@ class PoolCoverageApp:
         self._worker = threading.Thread(
             target=self._worker_run,
             args=(video, self._calib, out_dir, target, sensitivity,
-                  start_time, speed_factor, overlay_width, make_video, seed, tracker),
+                  start_time, speed_factor, overlay_width, make_video, seed, tracker,
+                  predict),
             name="PoolCoverageAnalyze",
             daemon=True,
         )
@@ -2255,7 +2270,8 @@ class PoolCoverageApp:
         return out_dir
 
     def _worker_run(self, video, calib, out_dir, target, sensitivity,
-                    start_time, speed_factor, overlay_width, make_video, seed, tracker):
+                    start_time, speed_factor, overlay_width, make_video, seed, tracker,
+                    predict):
         """后台线程：只调用 core，不碰任何 Tk 控件，全部结果走 queue。"""
         try:
             result = core.analyze(
@@ -2270,6 +2286,7 @@ class PoolCoverageApp:
                 make_video=make_video,
                 seed=seed,
                 tracker=tracker,
+                predict=predict,
             )
             self._queue.put(("result", result))
         except BaseException as exc:  # noqa: BLE001 - 线程里必须兜住一切
@@ -2422,6 +2439,7 @@ class PoolCoverageApp:
         self.combo_template.configure(state="disabled" if analyzing else "readonly")
         self.combo_target.configure(state="disabled" if analyzing else "readonly")
         self.combo_tracker.configure(state="disabled" if analyzing else "readonly")
+        self.chk_predict.configure(state="disabled" if analyzing else "normal")
         if analyzing or self.var_skip_video.get():
             self.combo_overlay.configure(state="disabled")
         else:
