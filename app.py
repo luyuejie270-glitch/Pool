@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""泳池机器人覆盖率分析 v1.0.0 —— Tkinter 桌面界面。
-
-v1.0.0 新增「半自动模式」：主窗口顶部切换模式，半自动模式下用
-SemiAutoDialog 人工点选起点 + 分段跟踪，最后由 core.analyze(dets_override=...)
-出图；自动模式的行为与 v0.9.3 完全一致。
+"""泳池机器人覆盖率分析 v1.3.0 —— Tkinter 桌面界面。
 
 分析算法在 core.py（接口契约见 INTERFACE.md）。本模块遵守两条硬约束：
 
@@ -36,18 +32,9 @@ try:  # 缺少 core.py 时也允许 import 成功，main() 会给出中文提示
 except Exception:  # pragma: no cover - 仅在文件缺失/依赖损坏时触发
     core = None
 
-APP_TITLE = "泳池机器人覆盖率分析 v1.0.0"
+APP_TITLE = "泳池机器人覆盖率分析 v1.3.0"
 MIN_WINDOW_WIDTH = 900
 MIN_WINDOW_HEIGHT = 680
-
-# 运行模式（主窗口顶部单选）：自动模式行为与旧版一致，半自动模式走 SemiAutoDialog
-MODE_AUTO = "auto"
-MODE_SEMI = "semi"
-MODE_LABELS = ((MODE_AUTO, "自动模式"), (MODE_SEMI, "半自动模式"))
-SEMI_MIN_BOX = 4                     # 半自动：框宽/高下限（原视频像素）
-SEMI_MAX_BOX = 800                   # 半自动：框宽/高上限
-SEMI_DEFAULT_BOX = 64                # 半自动：默认框边长的兜底值
-TRACK_CHUNK = 240                    # 半自动跟踪分批帧数（决定「暂停」的响应粒度）
 
 SHAPE_RECT = "rect"
 SHAPE_ELLIPSE = "ellipse"
@@ -61,6 +48,7 @@ POLY_POINTS_MIN = 4                  # 手绘模式标定点数下限
 POLY_POINTS_MAX = 50                 # 手绘模式标定点数上限
 POLY_POINTS_DEFAULT = 8              # 手绘模式标定点数默认值
 SEED_MIN_BOX = 6                     # 手动框选机器人时允许的最小框（原视频像素）
+REFLECT_MIN_AREA_RATIO = 0.0005      # 一块反光区至少占画面 0.05%，避免误触成一堆碎块
 TEMPLATES_DIR_NAME = "PoolCoverageTemplates"
 UI_CONFIG_NAME = "ui_config.json"
 
@@ -80,13 +68,15 @@ TARGET_MAP = {"自动": "auto",
 TARGET_LABELS = ("自动", "白色机器人（白壳+深色滤网）", "黑色机器人（黑壳+白边）")
 TRACKER_LABELS = ("经典（0.5.4 原版）",
                   "经典（0.5.4 防瞬移）",
+                  "经典（0.5.4 大目标过滤）",
                   "智能外观跟踪（需框选机器人）",
                   "多轨迹（0.7，备用）")
 TRACKER_MAP = {
     TRACKER_LABELS[0]: ("classic", False),
     TRACKER_LABELS[1]: ("classic", True),
-    TRACKER_LABELS[2]: ("smart", False),
-    TRACKER_LABELS[3]: ("multi", False),
+    TRACKER_LABELS[2]: ("classic_big", False),
+    TRACKER_LABELS[3]: ("smart", False),
+    TRACKER_LABELS[4]: ("multi", False),
 }
 
 MARK_COLORS = ("#ff5252", "#ffd740", "#69f0ae", "#40c4ff")
@@ -110,22 +100,6 @@ def app_dir() -> str:
 def default_reports_root() -> str:
     """默认输出根目录：<程序目录>/PoolCoverageReports。"""
     return os.path.join(app_dir(), "PoolCoverageReports")
-
-
-def make_out_dir(reports_root: str, video: str) -> str:
-    """在输出根目录下创建本次结果的子目录（自动/半自动模式共用）。"""
-    os.makedirs(reports_root, exist_ok=True)
-    stem = os.path.splitext(os.path.basename(video))[0]
-    stem = re.sub(r'[\\/:*?"<>|\s]+', "_", stem).strip("._")[:40] or "video"
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    base = os.path.join(reports_root, "%s_%s" % (stamp, stem))
-    out_dir = base
-    index = 2
-    while os.path.isdir(out_dir):
-        out_dir = "%s_%d" % (base, index)
-        index += 1
-    os.makedirs(out_dir, exist_ok=True)
-    return out_dir
 
 
 def format_duration(seconds: float) -> str:
@@ -1250,174 +1224,98 @@ class RobotSeedDialog(tk.Toplevel):
         self.destroy()
 
 
-# ============================================================ 半自动跟踪窗口
-class SemiAutoDialog(tk.Toplevel):
-    """半自动跟踪（v1.0.0）：人工点选起点，core.SemiAutoTracker 分段跟踪。
+# ============================================================ 反光区标注窗口
+class ReflectMarkDialog(tk.Toplevel):
+    """反光区排除：在首帧上用鼠标圈出反光/漂浮物区域（可画多块）。
 
-    交互：单击机器人 → suggest_box 吸附 → 确认尺寸 → 「开始识别」跟到丢失；
-    丢失后再点/拖框 → 「继续识别」；最后「保存并计算」把合并后的逐帧框交给
-    core.analyze(dets_override=...) 出覆盖率/覆盖图/热力图/曲线/轨迹。
-
-    线程：track_forward / analyze 都在后台线程里跑，只调用 core；回传结果走
-    queue，由 after() 轮询在主线程处理，绝不跨线程碰 Tk 控件。
+    dialog.result 是原视频坐标的多边形列表 [[[x, y], ...], ...]；
+    取消 / ESC 时保持 None（与其它对话框一致，主窗口据此判断是否覆盖旧标注）。
+    空列表也是合法结果——表示“确实没有要排除的区域”。
     """
 
     MAX_CANVAS_W = 1000
     MAX_CANVAS_H = 560
-    MIN_DRAG_PX = 4          # 小于这个位移算单击
-    POLL_MS = 80
+    MIN_AREA_RATIO = REFLECT_MIN_AREA_RATIO
+    MIN_POINT_STEP = 2.0     # 描边采样最小间距（画布像素）
 
-    def __init__(self, master, video_path: str, calib, *, out_root: str = "",
-                 start_time: str = "", speed_factor: float = 1.0,
-                 overlay_width: int = 1280, make_video: bool = True,
-                 target: str = "dark", sensitivity: float = 0.5,
-                 tracker=None):
+    def __init__(self, master, video_path: str, frame=None, initial=None):
         super().__init__(master)
         self.withdraw()
+        self.result = None
+        self._video_path = video_path
+        self._regions = []       # 每块是 [[x, y], ...]，原视频坐标
+        self._stroke = []        # 当前笔画（画布坐标）
+        self._stroke_id = None
+        self._photo = None
+
         if core is None:
             self.destroy()
             raise RuntimeError("缺少分析核心 core.py")
-        self.result = None
-        self.video_path = video_path
-        self.calib = calib
-        self._out_root = out_root or default_reports_root()
-        self._start_time = (start_time or "").strip()
+
+        if frame is None:
+            frame = core.probe_frame(video_path)  # 默认第 0 帧
         try:
-            self._speed = float(speed_factor or 1.0)
-        except (TypeError, ValueError):
-            self._speed = 1.0
-        self._overlay_width = int(overlay_width or 1280)
-        self._make_video = bool(make_video)
-        self._target = target if target in ("dark", "bright") else "dark"
-        self._sensitivity = min(1.0, max(0.0, float(sensitivity or 0.0)))
+            self._frame_h, self._frame_w = int(frame.shape[0]), int(frame.shape[1])
+        except Exception:
+            self.destroy()
+            raise RuntimeError("画面数据为空")
 
-        self._tracker = tracker
-        if self._tracker is None:
-            self._tracker = core.SemiAutoTracker(
-                video_path, calib, target=self._target,
-                sensitivity=self._sensitivity)
-        self._n_frames = int(getattr(self._tracker, "n_frames", 0) or 0)
-        if self._n_frames <= 0:
-            info = core.video_info(video_path)
-            self._n_frames = max(1, int(info.get("frames") or 1))
-        self._vw = int(getattr(self._tracker, "vw", 0) or 0)
-        self._vh = int(getattr(self._tracker, "vh", 0) or 0)
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        max_w = max(480, min(self.MAX_CANVAS_W, int(screen_w * 0.9)))
+        max_h = max(320, min(self.MAX_CANVAS_H, int(screen_h * 0.68)))
+        self._photo, disp_w, disp_h, self._scale = frame_to_photo(frame, max_w, max_h)
+        self._disp_w, self._disp_h = disp_w, disp_h
 
-        self._cur = 0
-        self._photo = None
-        self._scale = 1.0
-        self._disp_w = 0
-        self._disp_h = 0
-        self._box = None              # 待标注/已确认框 [x,y,w,h]，原视频像素（float）
-        self._drag_start = None       # 画布坐标
-        self._drag_now = None
-        self._segments = []           # [{"start": k0, "dets": {帧: det}, "stop": k}]
-        self._merged = {}             # 合并后的 {帧: det}，后段覆盖前段
-        self._busy = False
-        self._pause_flag = threading.Event()
-        self._queue = queue.Queue()
-        self._poll_active = False
-        self._poll_id = None
-        self._frame_job = None
-        self._out_dir = ""
-        self._last_dets = None
-
-        self.title("半自动跟踪 —— %s" % os.path.basename(video_path))
+        self.title("标注反光区 —— %s" % os.path.basename(video_path))
         self.transient(master)
         self.resizable(False, False)
 
         outer = ttk.Frame(self, padding=10)
         outer.pack(fill="both", expand=True)
 
-        # ---- 帧滑杆（拖动只查看/跳转，不触发跟踪）
-        bar = ttk.Frame(outer)
-        bar.pack(fill="x", pady=(0, 6))
-        self.var_frame_text = tk.StringVar(value="第 1 / %d 帧" % self._n_frames)
-        ttk.Label(bar, textvariable=self.var_frame_text, width=18).pack(side="left")
-        self.var_frame = tk.DoubleVar(value=0.0)
-        self.scale_frame = ttk.Scale(bar, from_=0.0,
-                                     to=float(max(0, self._n_frames - 1)),
-                                     length=380, variable=self.var_frame,
-                                     command=self._on_frame_scale)
-        self.scale_frame.pack(side="left", padx=(0, 8))
-        self.btn_goto = ttk.Button(bar, text="跳到该帧", width=10,
-                                   command=self._goto_frame)
-        self.btn_goto.pack(side="left")
-        ttk.Label(bar, text="（拖动只查看，不自动跟踪）",
-                  style="Hint.TLabel").pack(side="left", padx=(8, 0))
-
-        # ---- 画面
-        self.canvas = tk.Canvas(outer, width=960, height=540, bg="#101010",
+        self.canvas = tk.Canvas(outer, width=disp_w, height=disp_h, bg="#101010",
                                 highlightthickness=1, highlightbackground="#666666",
                                 cursor="crosshair")
         self.canvas.pack()
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
         self.canvas.bind("<Button-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
 
-        self.var_hint = tk.StringVar(value="在机器人上点一下（或拖框）设定起点")
+        self.var_hint = tk.StringVar(
+            value="用鼠标圈出反光区域（可画多块）；这些区域不会被当作机器人起点，"
+                  "机器人经过时仍可正常跟随。")
         ttk.Label(outer, textvariable=self.var_hint, foreground="#333333",
-                  wraplength=980, justify="left").pack(fill="x", pady=(8, 4))
+                  wraplength=disp_w).pack(fill="x", pady=(8, 4))
 
-        # ---- 取框方式 + 尺寸
-        ctrl = ttk.Frame(outer)
-        ctrl.pack(fill="x", pady=(0, 4))
-        self.var_pick = tk.StringVar(value="click")
-        ttk.Radiobutton(ctrl, text="单击点选", value="click",
-                        variable=self.var_pick).grid(row=0, column=0, padx=(0, 10))
-        ttk.Radiobutton(ctrl, text="拖拽框选", value="drag",
-                        variable=self.var_pick).grid(row=0, column=1, padx=(0, 18))
-        ttk.Label(ctrl, text="尺寸：宽").grid(row=0, column=2, sticky="w")
-        self.var_box_w = tk.StringVar(value=str(SEMI_DEFAULT_BOX))
-        self.spin_w = ttk.Spinbox(ctrl, from_=SEMI_MIN_BOX, to=SEMI_MAX_BOX,
-                                  width=6, textvariable=self.var_box_w)
-        self.spin_w.grid(row=0, column=3, padx=(4, 10))
-        ttk.Label(ctrl, text="高").grid(row=0, column=4, sticky="w")
-        self.var_box_h = tk.StringVar(value=str(SEMI_DEFAULT_BOX))
-        self.spin_h = ttk.Spinbox(ctrl, from_=SEMI_MIN_BOX, to=SEMI_MAX_BOX,
-                                  width=6, textvariable=self.var_box_h)
-        self.spin_h.grid(row=0, column=5, padx=(4, 10))
-        self.btn_apply_size = ttk.Button(ctrl, text="应用尺寸", width=10,
-                                         command=self._apply_size)
-        self.btn_apply_size.grid(row=0, column=6, padx=(0, 10))
-        ttk.Label(ctrl, text="像素 %d–%d（点选/拖框后自动填建议尺寸，可手改）"
-                            % (SEMI_MIN_BOX, SEMI_MAX_BOX),
-                  style="Hint.TLabel").grid(row=0, column=7, sticky="w")
+        self.var_count = tk.StringVar(value="已标注 0 块")
+        ttk.Label(outer, textvariable=self.var_count, foreground="#b26a00").pack(
+            anchor="w", pady=(0, 6))
 
-        # ---- 操作按钮
         buttons = ttk.Frame(outer)
-        buttons.pack(pady=(4, 4))
-        self.btn_track = ttk.Button(buttons, text="开始识别", width=14,
-                                    command=self._start_track)
-        self.btn_pause = ttk.Button(buttons, text="暂停", width=8,
-                                    command=self._pause_track, state="disabled")
-        self.btn_undo = ttk.Button(buttons, text="撤销上一段", width=12,
-                                   command=self._undo_segment, state="disabled")
-        self.btn_save = ttk.Button(buttons, text="保存并计算", width=12,
-                                   command=self._save_and_analyze, state="disabled")
-        self.btn_open_out = ttk.Button(buttons, text="打开输出目录", width=12,
-                                       command=self._open_output_dir,
-                                       state="disabled")
-        self.btn_close = ttk.Button(buttons, text="关闭", width=8,
-                                    command=self._on_close)
-        for index, btn in enumerate((self.btn_track, self.btn_pause, self.btn_undo,
-                                     self.btn_save, self.btn_open_out, self.btn_close)):
-            btn.grid(row=0, column=index, padx=4)
+        buttons.pack()
+        self.btn_undo = ttk.Button(buttons, text="撤销上一块", width=12,
+                                   state="disabled", command=self._undo_last)
+        self.btn_clear = ttk.Button(buttons, text="清空", width=10, state="disabled",
+                                    command=self._clear_all)
+        self.btn_ok = ttk.Button(buttons, text="确定", width=10, command=self._confirm)
+        self.btn_cancel = ttk.Button(buttons, text="取消", width=10, command=self._cancel)
+        for index, btn in enumerate((self.btn_undo, self.btn_clear, self.btn_ok,
+                                     self.btn_cancel)):
+            btn.grid(row=0, column=index, padx=6)
 
-        # ---- 状态
-        self.var_status = tk.StringVar(value="已跟踪 0 帧 / 0 段")
-        ttk.Label(outer, textvariable=self.var_status, style="Value.TLabel").pack(
-            anchor="w", pady=(4, 0))
-        self.var_reason = tk.StringVar(value="")
-        ttk.Label(outer, textvariable=self.var_reason, foreground="#b26a00").pack(
-            anchor="w")
+        self.bind("<Escape>", lambda _e: self._cancel())
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.bind("<Escape>", lambda _e: self._on_close())
-
-        if not self._load_frame(0, clear_box=True):
-            self.destroy()
-            raise RuntimeError("无法读取视频画面")
+        if initial:
+            for poly in initial:
+                try:
+                    pts = [[float(p[0]), float(p[1])] for p in poly if len(p) >= 2]
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if len(pts) >= 3:
+                    self._regions.append(pts)
+        self._redraw()
 
         self.update_idletasks()
         try:
@@ -1429,21 +1327,293 @@ class SemiAutoDialog(tk.Toplevel):
         except tk.TclError:
             pass
         self.deiconify()
-        try:
-            self.grab_set()
-        except tk.TclError:
-            pass
+        self.grab_set()
         self.focus_set()
 
-    # -------------------------------------------------- 提示框（便于测试替换）
-    def _info(self, title, message):
-        messagebox.showinfo(title, message, parent=self)
+    # -------------------------------------------------- 坐标换算
+    def _to_original(self, x: float, y: float):
+        if self._scale <= 0:
+            return float(x), float(y)
+        return float(x) / self._scale, float(y) / self._scale
 
-    def _warn(self, title, message):
-        messagebox.showwarning(title, message, parent=self)
+    def _to_display(self, x: float, y: float):
+        return float(x) * self._scale, float(y) * self._scale
 
-    def _ask_yesno(self, title, message):
-        return bool(messagebox.askyesno(title, message, parent=self))
+    def _canvas_point(self, event):
+        """鼠标坐标夹到画布内，避免拖出画布产生越界点。"""
+        x = max(0.0, min(float(event.x), float(self._disp_w)))
+        y = max(0.0, min(float(event.y), float(self._disp_h)))
+        return x, y
+
+    # -------------------------------------------------- 涂画
+    def _on_press(self, event):
+        self._stroke = [self._canvas_point(event)]
+        self._stroke_id = None
+        self._draw_stroke()
+
+    def _on_drag(self, event):
+        if not self._stroke:
+            return
+        x, y = self._canvas_point(event)
+        lx, ly = self._stroke[-1]
+        if abs(x - lx) + abs(y - ly) < self.MIN_POINT_STEP:
+            return
+        self._stroke.append((x, y))
+        self._draw_stroke()
+
+    def _on_release(self, event):
+        if not self._stroke:
+            return
+        if event is not None:
+            x, y = self._canvas_point(event)
+            lx, ly = self._stroke[-1]
+            if abs(x - lx) + abs(y - ly) >= self.MIN_POINT_STEP:
+                self._stroke.append((x, y))
+        stroke = list(self._stroke)
+        self._stroke = []
+        self._delete_stroke()
+        if len(stroke) < 3:
+            self.var_hint.set("这条笔画点太少：请按住鼠标沿着反光区边缘拖一圈。")
+            self._redraw()
+            return
+        poly = []
+        for x, y in stroke:
+            ox, oy = self._to_original(x, y)
+            poly.append([round(ox, 1), round(oy, 1)])
+        area = self._polygon_area(poly)
+        min_area = self.MIN_AREA_RATIO * max(1, self._frame_w * self._frame_h)
+        if area < min_area:
+            self.var_hint.set("这块太小（不到画面 0.05%%）：请圈得大一点再松手。")
+            self._redraw()
+            return
+        self._regions.append(poly)
+        self._redraw()
+        self.var_hint.set("已加入第 %d 块反光区；可以继续圈下一块，或点“确定”。"
+                          % len(self._regions))
+
+    @staticmethod
+    def _polygon_area(points) -> float:
+        """鞋带公式求多边形面积（绝对值）。"""
+        if not points or len(points) < 3:
+            return 0.0
+        total = 0.0
+        count = len(points)
+        for index in range(count):
+            x1, y1 = float(points[index][0]), float(points[index][1])
+            x2, y2 = float(points[(index + 1) % count][0]), float(points[(index + 1) % count][1])
+            total += x1 * y2 - x2 * y1
+        return abs(total) * 0.5
+
+    # -------------------------------------------------- 绘制
+    def _delete_stroke(self):
+        if self._stroke_id is not None:
+            try:
+                self.canvas.delete(self._stroke_id)
+            except tk.TclError:
+                pass
+            self._stroke_id = None
+
+    def _draw_stroke(self):
+        self._delete_stroke()
+        if len(self._stroke) >= 2:
+            flat = [coord for point in self._stroke for coord in point]
+            try:
+                self._stroke_id = self.canvas.create_line(
+                    *flat, fill="#ff5252", width=2, joinstyle="round", tags="stroke")
+            except tk.TclError:
+                self._stroke_id = None
+        elif len(self._stroke) == 1:
+            x, y = self._stroke[0]
+            try:
+                self._stroke_id = self.canvas.create_oval(
+                    x - 2, y - 2, x + 2, y + 2, fill="#ff5252", outline="",
+                    tags="stroke")
+            except tk.TclError:
+                self._stroke_id = None
+
+    def _redraw(self):
+        self.canvas.delete("region")
+        for index, poly in enumerate(self._regions):
+            flat = []
+            for px, py in poly:
+                dx, dy = self._to_display(px, py)
+                flat.extend((dx, dy))
+            if len(flat) < 6:
+                continue
+            try:
+                # Tk 画布没有 alpha：用浅红填充 + stipple 做半透明效果
+                self.canvas.create_polygon(flat, fill="#ff8a80", stipple="gray25",
+                                           outline="#e53935", width=2, tags="region")
+                cx = sum(flat[0::2]) / max(1, len(flat) // 2)
+                cy = sum(flat[1::2]) / max(1, len(flat) // 2)
+                self.canvas.create_text(cx, cy, text=str(index + 1), fill="#b71c1c",
+                                        tags="region")
+            except tk.TclError:
+                try:
+                    self.canvas.create_polygon(flat, fill="", outline="#e53935",
+                                               width=2, tags="region")
+                except tk.TclError:
+                    continue
+        self._refresh_state()
+
+    def _refresh_state(self):
+        count = len(self._regions)
+        self.var_count.set("已标注 %d 块" % count)
+        undo_state = "normal" if count else "disabled"
+        try:
+            self.btn_undo.configure(state=undo_state)
+            self.btn_clear.configure(state=undo_state)
+        except tk.TclError:
+            pass
+
+    # -------------------------------------------------- 按钮
+    def _undo_last(self):
+        if not self._regions:
+            return
+        self._regions.pop()
+        self._redraw()
+        self.var_hint.set("已撤销上一块；还剩 %d 块。" % len(self._regions))
+
+    def _clear_all(self):
+        if not self._regions:
+            return
+        self._regions = []
+        self._redraw()
+        self.var_hint.set("已清空全部反光区标注。")
+
+    def _confirm(self):
+        regions = []
+        for poly in self._regions:
+            if len(poly) >= 3:
+                regions.append([[float(x), float(y)] for x, y in poly])
+        self.result = regions
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+
+# ============================================================ 起始点标注窗口
+class StartPointDialog(tk.Toplevel):
+    """手动指定起始点：在某一帧上点出机器人位置，返回 {"frame": k, "cx": x, "cy": y}。
+
+    坐标是原视频像素；取消 / ESC 时 result 保持 None。import 本模块不会创建窗口。
+    """
+
+    MAX_CANVAS_W = 1000
+    MAX_CANVAS_H = 560
+
+    def __init__(self, master, video_path: str, info=None, initial=None):
+        super().__init__(master)
+        self.withdraw()
+        self.result = None
+        self._video_path = video_path
+        self._photo = None
+        self._scale = 1.0
+        self._disp_w = 0
+        self._disp_h = 0
+        self._point = None          # (x, y)，原视频坐标
+        self._frame_index = 0
+        self._frame_job = None
+
+        if core is None:
+            self.destroy()
+            raise RuntimeError("缺少分析核心 core.py")
+
+        if not isinstance(info, dict) or not info:
+            info = core.video_info(video_path)
+        self._src_w = int(info.get("width") or 0)
+        self._src_h = int(info.get("height") or 0)
+        self._frames = max(1, int(info.get("frames") or 0))
+
+        width = self._src_w or 1280
+        height = self._src_h or 720
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        max_w = max(480, min(self.MAX_CANVAS_W, int(screen_w * 0.9)))
+        max_h = max(320, min(self.MAX_CANVAS_H, int(screen_h * 0.68)))
+        scale = min(max_w / float(width), max_h / float(height), 1.0)
+        self._disp_w = max(1, int(round(width * scale)))
+        self._disp_h = max(1, int(round(height * scale)))
+
+        self.title("手动指定起始点 —— %s" % os.path.basename(video_path))
+        self.transient(master)
+        self.resizable(False, False)
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        # ---- 帧选择条
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(bar, text="帧：").pack(side="left")
+        self.var_frame = tk.DoubleVar(value=0.0)
+        self.scale_frame = ttk.Scale(bar, from_=0.0, to=float(max(0, self._frames - 1)),
+                                     length=300, variable=self.var_frame,
+                                     command=self._on_frame_scale)
+        self.scale_frame.pack(side="left", padx=(0, 8))
+        self.var_frame_text = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.var_frame_text, width=18).pack(
+            side="left", padx=(0, 8))
+        self.btn_prev = ttk.Button(bar, text="上一帧", width=8,
+                                   command=lambda: self._step_frame(-1))
+        self.btn_prev.pack(side="left", padx=(0, 6))
+        self.btn_next = ttk.Button(bar, text="下一帧", width=8,
+                                   command=lambda: self._step_frame(1))
+        self.btn_next.pack(side="left")
+
+        self.canvas = tk.Canvas(outer, width=self._disp_w, height=self._disp_h,
+                                bg="#101010", highlightthickness=1,
+                                highlightbackground="#666666", cursor="crosshair")
+        self.canvas.pack()
+        self.canvas.bind("<Button-1>", self._on_click)
+
+        self.var_hint = tk.StringVar(
+            value="把机器人位置点出来（这一帧就是跟踪起点）；可用顶部滑杆换到机器人清晰的一帧。")
+        ttk.Label(outer, textvariable=self.var_hint, foreground="#333333",
+                  wraplength=self._disp_w).pack(fill="x", pady=(8, 6))
+
+        buttons = ttk.Frame(outer)
+        buttons.pack()
+        self.btn_ok = ttk.Button(buttons, text="确定", width=10, command=self._confirm)
+        self.btn_cancel = ttk.Button(buttons, text="取消", width=10, command=self._cancel)
+        for index, btn in enumerate((self.btn_ok, self.btn_cancel)):
+            btn.grid(row=0, column=index, padx=6)
+
+        self.bind("<Escape>", lambda _e: self._cancel())
+
+        start_frame = 0
+        start_point = None
+        if isinstance(initial, dict):
+            try:
+                start_frame = int(initial.get("frame", 0))
+            except (TypeError, ValueError):
+                start_frame = 0
+            try:
+                start_point = (float(initial.get("cx")), float(initial.get("cy")))
+            except (TypeError, ValueError):
+                start_point = None
+        start_frame = max(0, min(start_frame, self._frames - 1))
+        if not self._load_frame(start_frame):
+            self.destroy()
+            raise RuntimeError("无法读取视频画面")
+        if start_point is not None:
+            self._point = start_point
+            self._redraw_marker()
+
+        self.update_idletasks()
+        try:
+            px, py = master.winfo_rootx(), master.winfo_rooty()
+            pw, ph = master.winfo_width(), master.winfo_height()
+            x = max(0, px + (pw - self.winfo_reqwidth()) // 2)
+            y = max(0, py + (ph - self.winfo_reqheight()) // 3)
+            self.geometry("+%d+%d" % (x, y))
+        except tk.TclError:
+            pass
+        self.deiconify()
+        self.grab_set()
+        self.focus_set()
 
     # -------------------------------------------------- 坐标换算
     def _to_original(self, x, y):
@@ -1455,18 +1625,11 @@ class SemiAutoDialog(tk.Toplevel):
         return float(x) * self._scale, float(y) * self._scale
 
     # -------------------------------------------------- 帧切换
-    def _clamp_frame(self, index) -> int:
-        try:
-            index = int(round(float(index)))
-        except (TypeError, ValueError):
-            index = 0
-        return max(0, min(index, self._n_frames - 1))
-
     def _update_frame_ui(self):
-        self.var_frame_text.set("第 %d / %d 帧" % (self._cur + 1, self._n_frames))
+        self.var_frame_text.set("第 %d / %d 帧" % (self._frame_index + 1, self._frames))
         try:
-            if abs(float(self.var_frame.get()) - self._cur) > 0.01:
-                self.var_frame.set(float(self._cur))
+            if abs(float(self.var_frame.get()) - self._frame_index) > 0.01:
+                self.var_frame.set(float(self._frame_index))
         except (tk.TclError, ValueError):
             pass
 
@@ -1481,576 +1644,115 @@ class SemiAutoDialog(tk.Toplevel):
     def _on_frame_scale(self, _value=None):
         self._cancel_frame_job()
         try:
-            index = self._clamp_frame(self.var_frame.get())
+            index = int(round(float(self.var_frame.get())))
         except (tk.TclError, ValueError):
-            index = self._cur
-        self._frame_job = self.after(80, lambda: self._on_frame_job(index))
+            index = 0
+        index = max(0, min(index, self._frames - 1))
+        self.var_frame_text.set("第 %d / %d 帧" % (index + 1, self._frames))
+        if index == self._frame_index:
+            return
+        self._frame_job = self.after(80, lambda: self._load_frame_if_alive(index))
 
-    def _on_frame_job(self, index):
+    def _load_frame_if_alive(self, index: int):
         self._frame_job = None
         try:
             if not self.winfo_exists():
                 return
         except tk.TclError:
             return
-        if index == self._cur and self._box is None:
-            self._update_frame_ui()
-            return
-        self._load_frame(index, clear_box=True)
+        self._load_frame(index)
 
-    def _goto_frame(self):
-        if self._busy:
-            self._info("正在识别", "识别过程中不能跳帧，请先点「暂停」。")
-            return
-        try:
-            index = self._clamp_frame(self.var_frame.get())
-        except (tk.TclError, ValueError):
-            index = self._cur
+    def _step_frame(self, delta):
         self._cancel_frame_job()
-        self._load_frame(index, clear_box=True)
-        self.var_hint.set("已跳到第 %d 帧（未跟踪）。在机器人上点一下或拖框后点「开始识别」。"
-                          % (index + 1))
+        index = max(0, min(self._frame_index + int(delta), self._frames - 1))
+        self.var_frame.set(float(index))
+        self._cancel_frame_job()
+        self._load_frame(index)
 
-    # -------------------------------------------------- 显示当前帧
-    def _load_frame(self, index, clear_box=True) -> bool:
-        index = self._clamp_frame(index)
+    def _read_frame(self, index):
         try:
-            frame = self._tracker.frame(index)
+            return core.probe_frame(self._video_path, int(index)), ""
         except Exception as exc:
-            self.var_hint.set("读取第 %d 帧失败：%s" % (index + 1, exc))
+            return None, str(exc)
+
+    def _load_frame(self, index: int) -> bool:
+        index = max(0, min(int(index), self._frames - 1))
+        frame, error = self._read_frame(index)
+        if frame is None:
+            self.var_hint.set("读取第 %d 帧失败：%s" % (index + 1, error))
             return False
         try:
-            photo, disp_w, disp_h, scale = frame_to_photo(frame, self.MAX_CANVAS_W,
-                                                          self.MAX_CANVAS_H)
+            photo, disp_w, disp_h, scale = frame_to_photo(frame, self._disp_w,
+                                                          self._disp_h)
         except Exception as exc:
             self.var_hint.set("显示画面失败：%s" % exc)
             return False
         if disp_w != self._disp_w or disp_h != self._disp_h:
             self._disp_w, self._disp_h = disp_w, disp_h
             self.canvas.configure(width=disp_w, height=disp_h)
-        if not self._vw or not self._vh:
-            self._vh, self._vw = frame.shape[:2]
         self._photo = photo
         self._scale = scale
-        self._cur = index
-        if clear_box:
-            self._box = None
-        self._drag_start = None
-        self._drag_now = None
+        self._frame_index = index
+        # 换帧后坐标不再对应，清掉旧标记，避免把上一帧的点当成这一帧的
+        self._point = None
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
         self._update_frame_ui()
-        self._redraw()
+        self._redraw_marker()
         return True
 
-    # -------------------------------------------------- 画布交互
-    def _on_press(self, event):
-        if self._busy:
-            return
-        self._drag_start = (float(event.x), float(event.y))
-        self._drag_now = self._drag_start
-        self._redraw()
-
-    def _on_drag(self, event):
-        if self._busy or self._drag_start is None:
-            return
-        self._drag_now = (float(event.x), float(event.y))
-        self._redraw()
-
-    def _on_release(self, event):
-        if self._busy or self._drag_start is None:
-            return
-        sx, sy = self._drag_start
-        self._drag_start = None
-        self._drag_now = None
-        x1 = max(0.0, min(float(event.x), float(self._disp_w)))
-        y1 = max(0.0, min(float(event.y), float(self._disp_h)))
-        moved = math.hypot(x1 - sx, y1 - sy)
-        if moved >= self.MIN_DRAG_PX:
-            self._set_box_from_drag(sx, sy, x1, y1)
-        elif self.var_pick.get() == "drag":
-            self._redraw()
-            self.var_hint.set("「拖拽框选」模式：请按住鼠标在机器人上拖出一个框。")
-        else:
-            self._set_box_from_click(x1, y1)
-
-    def _fit_box(self, box):
-        """把框夹进画面并限制宽高到 4–800 像素。"""
+    # -------------------------------------------------- 点选
+    def _on_click(self, event):
+        x = max(0.0, min(float(event.x), float(self._disp_w)))
+        y = max(0.0, min(float(event.y), float(self._disp_h)))
+        self._point = self._to_original(x, y)
+        self._redraw_marker()
         try:
-            x, y, w, h = [float(v) for v in box[:4]]
-        except (TypeError, ValueError):
-            return None
-        w = max(float(SEMI_MIN_BOX), min(float(SEMI_MAX_BOX), abs(w)))
-        h = max(float(SEMI_MIN_BOX), min(float(SEMI_MAX_BOX), abs(h)))
-        max_x = max(0.0, float(self._vw) - w) if self._vw else x
-        max_y = max(0.0, float(self._vh) - h) if self._vh else y
-        x = max(0.0, min(x, max_x))
-        y = max(0.0, min(y, max_y))
-        return [round(x, 2), round(y, 2), round(w, 2), round(h, 2)]
-
-    def _fill_size_inputs(self):
-        if self._box is None:
-            return
-        self.var_box_w.set(str(int(round(self._box[2]))))
-        self.var_box_h.set(str(int(round(self._box[3]))))
-
-    def _set_box_from_click(self, disp_x, disp_y):
-        ox, oy = self._to_original(disp_x, disp_y)
-        auto = False
-        try:
-            res = self._tracker.suggest_box(self._cur, ox, oy)
-            box = (res or {}).get("box")
-            auto = bool((res or {}).get("auto"))
-        except Exception as exc:
-            box = None
-            self.var_hint.set("自动吸附失败：%s" % exc)
-        if not box:
-            half = SEMI_DEFAULT_BOX / 2.0
-            box = [ox - half, oy - half, SEMI_DEFAULT_BOX, SEMI_DEFAULT_BOX]
-            auto = False
-        self._box = self._fit_box(box)
-        self._fill_size_inputs()
-        self._redraw()
-        if self._box is None:
-            return
-        w, h = int(round(self._box[2])), int(round(self._box[3]))
-        if auto:
-            self.var_hint.set("已吸附到自动检测框（%d×%d）。确认尺寸后点「开始识别」。" % (w, h))
-        else:
-            self.var_hint.set("附近没有检测到机器人，已用默认尺寸（%d×%d）；"
-                              "可改宽高后点「应用尺寸」，或重新拖框。" % (w, h))
-        self._update_status()
-
-    def _set_box_from_drag(self, sx, sy, ex, ey):
-        x0, y0 = self._to_original(min(sx, ex), min(sy, ey))
-        x1, y1 = self._to_original(max(sx, ex), max(sy, ey))
-        box = [x0, y0, x1 - x0, y1 - y0]
-        if box[2] < SEMI_MIN_BOX or box[3] < SEMI_MIN_BOX:
-            self._redraw()
-            self._info("框太小", "框选区域至少 %d×%d 像素，请重新拖拽，框住机器人本体。"
-                       % (SEMI_MIN_BOX, SEMI_MIN_BOX))
-            return
-        fitted = self._fit_box(box)
-        snapped = None
-        try:
-            res = self._tracker.detect_near(self._cur, fitted) or {}
-            if res.get("auto") and res.get("box"):
-                snapped = self._fit_box(res["box"])
-        except Exception:
-            snapped = None
-        self._box = snapped or fitted
-        self._fill_size_inputs()
-        self._redraw()
-        w, h = int(round(self._box[2])), int(round(self._box[3]))
-        if snapped:
-            self.var_hint.set("已按拖框就近吸附到检测框（%d×%d）。确认尺寸后点「开始识别」。"
-                              % (w, h))
-        else:
-            self.var_hint.set("使用手框（%d×%d，附近没有检测结果）。确认尺寸后点「开始识别」。"
-                              % (w, h))
-        self._update_status()
-
-    def _apply_size(self):
-        if self._busy:
-            return
-        if self._box is None:
-            self._info("还没有框", "请先在画面上点一下机器人，或拖出一个框。")
-            return
-        try:
-            w = int(round(float(self.var_box_w.get())))
-            h = int(round(float(self.var_box_h.get())))
-        except (tk.TclError, ValueError):
-            self._warn("尺寸无效", "宽和高的像素值必须是数字（%d–%d）。"
-                       % (SEMI_MIN_BOX, SEMI_MAX_BOX))
-            return
-        w = max(SEMI_MIN_BOX, min(SEMI_MAX_BOX, w))
-        h = max(SEMI_MIN_BOX, min(SEMI_MAX_BOX, h))
-        x, y, ow, oh = self._box
-        cx, cy = x + ow / 2.0, y + oh / 2.0
-        self._box = self._fit_box([cx - w / 2.0, cy - h / 2.0, w, h])
-        self._fill_size_inputs()
-        self._redraw()
-        self.var_hint.set("尺寸已更新为 %d×%d。确认后点「开始识别」。"
-                          % (int(round(self._box[2])), int(round(self._box[3]))))
-
-    # -------------------------------------------------- 绘制
-    def _redraw(self):
-        self.canvas.delete("track")
-        try:
-            self.canvas.delete("box")
-        except tk.TclError:
-            return
-        # 已确认轨迹：按帧号排序连线，帧号不连续处断开（不跨段硬连）
-        coords = []
-        prev_k = None
-        for k in sorted(self._merged):
-            det = self._merged.get(k)
-            if not det:
-                continue
-            x, y = self._to_display(det["cx"], det["cy"])
-            if prev_k is not None and k - prev_k > 1 and len(coords) >= 4:
-                self.canvas.create_line(*coords, fill="#ff8c00", width=2,
-                                        tags="track")
-                coords = []
-            coords.extend([x, y])
-            prev_k = k
-        if len(coords) >= 4:
-            self.canvas.create_line(*coords, fill="#ff8c00", width=2, tags="track")
-        elif len(coords) == 2:
-            x, y = coords
-            self.canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill="#ff8c00",
-                                    outline="", tags="track")
-        # 当前帧的检测框（绿）
-        det = self._merged.get(self._cur)
-        if det:
-            x0, y0 = self._to_display(det["cx"] - det["w"] / 2.0,
-                                      det["cy"] - det["h"] / 2.0)
-            x1, y1 = self._to_display(det["cx"] + det["w"] / 2.0,
-                                      det["cy"] + det["h"] / 2.0)
-            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#00c853", width=2,
-                                         tags="track")
-        # 待标注/已确认框（黄）+ 尺寸文字
-        if self._box is not None:
-            bx, by, bw, bh = self._box
-            x0, y0 = self._to_display(bx, by)
-            x1, y1 = self._to_display(bx + bw, by + bh)
-            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#ffd740", width=2,
-                                         tags="box")
-            self.canvas.create_text(x0 + 4, max(10.0, y0 - 10), anchor="w",
-                                    text="%d×%d" % (int(round(bw)), int(round(bh))),
-                                    fill="#ffd740", tags="box")
-        elif self._drag_start is not None and self._drag_now is not None:
-            sx, sy = self._drag_start
-            ex, ey = self._drag_now
-            self.canvas.create_rectangle(min(sx, ex), min(sy, ey),
-                                         max(sx, ex), max(sy, ey),
-                                         outline="#ffd740", width=2, dash=(5, 3),
-                                         tags="box")
-
-    # -------------------------------------------------- 状态
-    def _update_status(self):
-        segs = len([s for s in self._segments if s.get("dets")])
-        self.var_status.set("已跟踪 %d 帧 / %d 段" % (len(self._merged), segs))
-        self.btn_undo.configure(state="normal" if (segs and not self._busy)
-                                else "disabled")
-        self.btn_save.configure(state="normal" if (self._merged and not self._busy)
-                                else "disabled")
-        if not self._busy:
-            self.btn_track.configure(
-                text="继续识别" if self._merged else "开始识别")
-
-    def _set_busy(self, busy: bool):
-        self._busy = bool(busy)
-        state = "disabled" if busy else "normal"
-        for widget in (self.btn_track, self.btn_undo, self.btn_save,
-                       self.btn_apply_size, self.spin_w, self.spin_h,
-                       self.scale_frame, self.btn_goto):
-            try:
-                widget.configure(state=state)
-            except tk.TclError:
-                pass
-        self.btn_pause.configure(state="normal" if busy else "disabled")
-        if busy:
-            self.btn_open_out.configure(
-                state="normal" if self._out_dir else "disabled")
-        self._update_status()
-
-    # -------------------------------------------------- 跟踪线程
-    def _start_track(self):
-        if self._busy:
-            return
-        if self._box is None:
-            self._info("请先标出机器人",
-                       "请先在画面上单击机器人（或拖框），确认尺寸后再点「开始识别」。")
-            return
-        k0 = self._cur
-        box = list(self._box)
-        self._pause_flag.clear()
-        self._segments.append({"start": k0, "dets": {}, "stop": k0})
-        seg_index = len(self._segments) - 1
-        self._set_busy(True)
-        self.var_hint.set("识别中…（第 %d 帧）" % (k0 + 1))
-        self.var_reason.set("")
-        thread = threading.Thread(target=self._worker_track,
-                                  args=(k0, box, seg_index),
-                                  name="SemiAutoTrack", daemon=True)
-        thread.start()
-        self._start_poll()
-
-    def _worker_track(self, k0, box, seg_index):
-        """后台线程：分批调用 track_forward，只碰 core 和 queue。"""
-        try:
-            dets_all = {}
-            cur = int(k0)
-            cur_box = [float(v) for v in box]
-            reason = "lost"
-            total = int(self._n_frames)
-            while True:
-                dets, stop_k, why = self._tracker.track_forward(
-                    cur, cur_box, miss_limit=10, max_frames=TRACK_CHUNK)
-                if dets:
-                    dets_all.update(dets)
-                    last = dets[max(dets)]
-                    cur_box = [last["cx"] - last["w"] / 2.0,
-                               last["cy"] - last["h"] / 2.0,
-                               last["w"], last["h"]]
-                cur = int(stop_k)
-                if not dets:
-                    reason = "lost"
-                    break
-                if self._pause_flag.is_set():
-                    reason = "paused"
-                    break
-                if why == "lost":
-                    reason = "lost"
-                    break
-                if cur >= total - 1 or cur + 1 >= total:
-                    reason = "end"
-                    break
-            self._queue.put(("track", seg_index, dets_all, cur, reason))
-        except BaseException as exc:  # noqa: BLE001 - 线程兜住一切
-            self._queue.put(("track_error", seg_index,
-                             str(exc) or type(exc).__name__))
-
-    def _pause_track(self):
-        if not self._busy:
-            self.var_hint.set("当前没有在识别。")
-            return
-        self._pause_flag.set()
-        self.var_hint.set("正在暂停…（本批 %d 帧跑完就停）" % TRACK_CHUNK)
-
-    def _undo_segment(self):
-        if self._busy:
-            self._info("正在识别", "识别过程中不能撤销，请先点「暂停」。")
-            return
-        if not self._segments:
-            self.var_hint.set("还没有可撤销的跟踪段。")
-            return
-        seg = self._segments.pop()
-        self._merged = {}
-        for item in self._segments:
-            self._merged.update(item.get("dets") or {})
-        start = int(seg.get("start", 0))
-        self._load_frame(start, clear_box=True)
-        self.var_hint.set("已撤销最后一段（从第 %d 帧开始）。请重新标出机器人后点「开始识别」。"
-                          % (start + 1))
-        self.var_reason.set("")
-        self._update_status()
-
-    # -------------------------------------------------- 保存并计算
-    def _dets_override_list(self):
-        dets = [None] * self._n_frames
-        for k, det in self._merged.items():
-            try:
-                index = int(k)
-            except (TypeError, ValueError):
-                continue
-            if not (0 <= index < self._n_frames) or not det:
-                continue
-            w = float(det.get("w") or 0.0)
-            h = float(det.get("h") or 0.0)
-            area = det.get("area")
-            try:
-                area = float(area) if area is not None else w * h
-            except (TypeError, ValueError):
-                area = w * h
-            dets[index] = {"cx": float(det.get("cx") or 0.0),
-                           "cy": float(det.get("cy") or 0.0),
-                           "w": w, "h": h, "area": area}
-        return dets
-
-    def _save_and_analyze(self):
-        if self._busy:
-            self._info("正在识别", "请等本段结束或点「暂停」后再保存。")
-            return
-        if not self._merged:
-            self._info("还没有跟踪结果",
-                       "请先标出机器人并点「开始识别」，至少得到一段轨迹后再保存。")
-            return
-        dets = self._dets_override_list()
-        try:
-            out_dir = make_out_dir(self._out_root, self.video_path)
-        except OSError as exc:
-            messagebox.showerror("无法创建输出目录",
-                                 "无法创建输出目录：\n%s\n\n%s"
-                                 % (self._out_root, exc), parent=self)
-            return
-        self._out_dir = out_dir
-        self._last_dets = dets
-        self._set_busy(True)
-        self.var_hint.set("正在计算覆盖率…（输出目录：%s）" % out_dir)
-        threading.Thread(target=self._worker_analyze, args=(dets, out_dir),
-                         name="SemiAutoAnalyze", daemon=True).start()
-        self._start_poll()
-
-    def _worker_analyze(self, dets, out_dir):
-        """后台线程：只调用 core.analyze，结果走 queue。"""
-        try:
-            result = core.analyze(
-                self.video_path, self.calib, out_dir,
-                target="auto",
-                sensitivity=self._sensitivity,
-                dets_override=dets,
-                start_time=(self._start_time or None),
-                speed_factor=self._speed,
-                overlay_width=self._overlay_width,
-                make_video=self._make_video,
-                progress=lambda frac, msg: self._queue.put(("progress", frac, msg)),
-            )
-            self._queue.put(("analyzed", result))
-        except BaseException as exc:  # noqa: BLE001
-            self._queue.put(("analyze_error", str(exc) or type(exc).__name__,
-                             traceback.format_exc()))
-
-    def _open_output_dir(self):
-        path = self._out_dir or self._out_root
-        if not path:
-            return
-        try:
-            open_path(path)
-        except Exception as exc:
-            messagebox.showerror("打开失败", "无法打开输出目录：\n%s" % exc,
-                                 parent=self)
-
-    # -------------------------------------------------- 轮询
-    def _start_poll(self):
-        if self._poll_active:
-            return
-        self._poll_active = True
-        try:
-            self._poll_id = self.after(self.POLL_MS, self._poll_queue)
-        except tk.TclError:
-            self._poll_active = False
-
-    def _poll_queue(self):
-        self._poll_id = None
-        try:
-            while True:
-                message = self._queue.get_nowait()
-                try:
-                    self._handle_message(message)
-                except tk.TclError:
-                    raise
-                except Exception:
-                    sys.stderr.write(traceback.format_exc() + "\n")
-        except queue.Empty:
-            pass
-        except tk.TclError:
-            self._poll_active = False
-            return
-        if self._poll_active:
-            try:
-                self._poll_id = self.after(self.POLL_MS, self._poll_queue)
-            except tk.TclError:
-                self._poll_active = False
-
-    def _handle_message(self, message):
-        kind = message[0]
-        if kind == "track":
-            self._on_track_done(message[1], message[2], message[3], message[4])
-        elif kind == "track_error":
-            self._on_track_error(message[1], message[2])
-        elif kind == "progress":
-            try:
-                percent = int(round(max(0.0, min(1.0, float(message[1]))) * 100))
-            except (TypeError, ValueError):
-                percent = 0
-            self.var_hint.set("%s（%d%%）" % (message[2], percent))
-        elif kind == "analyzed":
-            self._on_analyzed(message[1])
-        elif kind == "analyze_error":
-            self._on_analyze_error(message[1], message[2])
-
-    def _on_track_done(self, seg_index, dets, stop_k, reason):
-        dets = dets or {}
-        if dets:
-            self._merged.update(dets)
-            if 0 <= seg_index < len(self._segments):
-                seg = self._segments[seg_index]
-                seg.setdefault("dets", {}).update(dets)
-                seg["stop"] = int(stop_k)
-        else:
-            if 0 <= seg_index < len(self._segments) and \
-                    not (self._segments[seg_index].get("dets")):
-                self._segments.pop(seg_index)
-        self._set_busy(False)
-        self._cur = self._clamp_frame(stop_k)
-        self._load_frame(self._cur, clear_box=True)
-        if reason == "lost":
-            self.var_hint.set("识别不到机器人，请点击/拖框标出它的位置，"
-                              "然后点『继续识别』")
-            self.var_reason.set("丢失于第 %d 帧（共确认 %d 帧）"
-                                % (self._cur + 1, len(self._merged)))
-        elif reason == "paused":
-            self.var_hint.set("已暂停（第 %d 帧）。点「继续识别」可接着跟。"
-                              % (self._cur + 1))
-            self.var_reason.set("已暂停，共确认 %d 帧" % len(self._merged))
-        else:
-            self.var_hint.set("已完成：已跟到视频末尾（第 %d 帧）。可以点「保存并计算」。"
-                              % (self._cur + 1))
-            self.var_reason.set("已到视频末尾，共确认 %d 帧" % len(self._merged))
-        self._redraw()
-        self._update_status()
-
-    def _on_track_error(self, seg_index, message):
-        if 0 <= seg_index < len(self._segments) and \
-                not (self._segments[seg_index].get("dets")):
-            self._segments.pop(seg_index)
-        self._set_busy(False)
-        self.var_reason.set("跟踪失败：%s" % message)
-        self.var_hint.set("识别出错，请重新点选机器人后再试。")
-        self._update_status()
-        messagebox.showerror("识别失败", str(message), parent=self)
-
-    def _on_analyzed(self, result):
-        self._set_busy(False)
-        self.result = result
-        self._analyze_result = result
-        self.btn_open_out.configure(state="normal")
-        out_dir = str(getattr(result, "out_dir", "") or self._out_dir)
-        coverage = float(getattr(result, "coverage", 0.0) or 0.0)
-        uncovered = float(getattr(result, "uncovered",
-                                  max(0.0, 1.0 - coverage)) or 0.0)
-        self.var_hint.set("计算完成。输出目录：%s（可点「打开输出目录」）" % out_dir)
-        self.var_reason.set("覆盖率 %s，漏洗 %s"
-                            % (percent_text(coverage), percent_text(uncovered)))
-        self._info("分析完成",
-                   "覆盖率：%s\n漏洗面积：%s\n输出目录：%s"
-                   % (percent_text(coverage), percent_text(uncovered), out_dir))
-
-    def _on_analyze_error(self, message, traceback_text=""):
-        self._set_busy(False)
-        self.var_hint.set("计算失败：%s" % message)
-        self.var_reason.set("计算失败：%s" % message)
-        if traceback_text:
-            try:
-                sys.stderr.write(traceback_text + "\n")
-            except Exception:
-                pass
-        messagebox.showerror("计算失败", str(message), parent=self)
-
-    # -------------------------------------------------- 关闭
-    def _on_close(self):
-        if self._busy:
-            if not self._ask_yesno("确认关闭",
-                                   "识别/计算仍在进行，关闭窗口会中止显示。确定关闭吗？"):
-                return
-        elif self._merged:
-            if not self._ask_yesno("确认关闭", "确定关闭？未保存的跟踪会丢失。"):
-                return
-        self._pause_flag.set()
-        self._poll_active = False
-        if self._poll_id is not None:
-            try:
-                self.after_cancel(self._poll_id)
-            except tk.TclError:
-                pass
-            self._poll_id = None
-        self._cancel_frame_job()
-        try:
-            self.destroy()
+            self.var_hint.set("已标在第 %d 帧（x=%d, y=%d）；点“确定”保存，或在画面别处重点一下。"
+                              % (self._frame_index + 1,
+                                 int(round(self._point[0])), int(round(self._point[1]))))
         except tk.TclError:
             pass
+
+    def _redraw_marker(self):
+        self.canvas.delete("mark")
+        if self._point is None:
+            return
+        x, y = self._to_display(self._point[0], self._point[1])
+        try:
+            # 十字准线（虚线贯穿画面）+ 圆点，位置一眼可见
+            self.canvas.create_line(0, y, self._disp_w, y, fill="#ffdd55",
+                                    dash=(6, 4), tags="mark")
+            self.canvas.create_line(x, 0, x, self._disp_h, fill="#ffdd55",
+                                    dash=(6, 4), tags="mark")
+            self.canvas.create_oval(x - 7, y - 7, x + 7, y + 7, outline="#ff5252",
+                                    width=2, tags="mark")
+            self.canvas.create_line(x - 14, y, x + 14, y, fill="#ff5252", width=2,
+                                    tags="mark")
+            self.canvas.create_line(x, y - 14, x, y + 14, fill="#ff5252", width=2,
+                                    tags="mark")
+            self.canvas.create_text(x + 12, max(10.0, y - 12), anchor="w",
+                                    text="起点", fill="#ff5252", tags="mark")
+        except tk.TclError:
+            pass
+
+    # -------------------------------------------------- 按钮
+    def _confirm(self):
+        if self._point is None:
+            messagebox.showwarning(
+                "还未标点",
+                "请先在画面上点一下机器人所在的位置，再点“确定”。", parent=self)
+            return
+        self.result = {
+            "frame": int(self._frame_index),
+            "cx": float(round(self._point[0], 2)),
+            "cy": float(round(self._point[1], 2)),
+        }
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
 
 
 # ============================================================ 历史对比窗口
@@ -2292,13 +1994,14 @@ class PoolCoverageApp:
         self._last_overlay_label = OVERLAY_CHOICES[0][0]
         self._robot_seed = None       # {"frame": n, "box": [x,y,w,h]}，None=自动检测
         self._last_seed = None
-        self._auto_only_widgets = []  # [(widget, grid_info)]：半自动模式隐藏的自动专有控件
+        self._reflect_regions = []    # 反光区排除：[[[x,y],...], ...]，原视频坐标
+        self._start_point = None      # 手动起始点：{"frame": k, "cx": x, "cy": y}
+        self._video_size = (0, 0)     # 当前视频 (宽, 高)，保存模板 / 套用模板时缩放用
 
         self._setup_fonts()
         self._build_ui()
         self._refresh_history()
         self._refresh_templates()
-        self._apply_mode_ui()
 
     # -------------------------------------------------- 外观
     def _setup_fonts(self):
@@ -2327,24 +2030,9 @@ class PoolCoverageApp:
         main = ttk.Frame(self.root, padding=12)
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=1)
+        main.rowconfigure(5, weight=1)
 
-        # ---- 0. 模式选择（自动 / 半自动）
-        mode_frame = ttk.Frame(main)
-        mode_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(mode_frame, text="模式：", style="Section.TLabel").pack(side="left")
-        self.var_mode = tk.StringVar(value=MODE_AUTO)
-        self.rb_mode_widgets = []
-        for value, text in MODE_LABELS:
-            radio = ttk.Radiobutton(mode_frame, text=text, value=value,
-                                    variable=self.var_mode,
-                                    command=self._on_mode_changed)
-            radio.pack(side="left", padx=(0, 16))
-            self.rb_mode_widgets.append(radio)
-        ttk.Label(mode_frame,
-                  text="自动模式：全自动检测跟踪；半自动模式：人工点选起点、分段跟到丢失（算法 0.5.4）",
-                  style="Hint.TLabel").pack(side="left", padx=(8, 0))
-
-        row = 1
+        row = 0
         # ---- 1. 视频
         video_box = ttk.LabelFrame(main, text=" 1. 选择视频 ", padding=8)
         video_box.grid(row=row, column=0, sticky="ew", pady=(0, 8))
@@ -2494,13 +2182,13 @@ class PoolCoverageApp:
                   style="Hint.TLabel").grid(row=5, column=0, columnspan=6, sticky="w",
                                             pady=(4, 0))
 
-        # ---- 3d. 手动框选机器人（可选；不框选则自动检测）——半自动模式隐藏
-        lbl_seed = ttk.Label(param_box, text="机器人框选：")
-        lbl_seed.grid(row=6, column=0, sticky="w", pady=(6, 0))
+        # ---- 3d. 手动框选机器人（可选；不框选则自动检测）
+        ttk.Label(param_box, text="机器人框选：").grid(row=6, column=0, sticky="w",
+                                                pady=(6, 0))
         self.var_robot_seed = tk.StringVar(value="未框选")
-        lbl_seed_text = ttk.Label(param_box, textvariable=self.var_robot_seed,
-                                  foreground="#b26a00")
-        lbl_seed_text.grid(row=6, column=1, sticky="w", padx=(0, 12), pady=(6, 0))
+        ttk.Label(param_box, textvariable=self.var_robot_seed,
+                  foreground="#b26a00").grid(row=6, column=1, sticky="w",
+                                             padx=(0, 12), pady=(6, 0))
         self.btn_robot_seed = ttk.Button(param_box, text="框选机器人…", width=12,
                                          command=self._choose_robot_seed)
         self.btn_robot_seed.grid(row=6, column=2, columnspan=2, sticky="w", pady=(6, 0))
@@ -2508,51 +2196,70 @@ class PoolCoverageApp:
                                                state="disabled",
                                                command=self._clear_robot_seed)
         self.btn_robot_seed_clear.grid(row=6, column=4, sticky="w", pady=(6, 0))
-        lbl_seed_hint = ttk.Label(param_box, text="小目标/反光强时用", style="Hint.TLabel")
-        lbl_seed_hint.grid(row=6, column=5, sticky="w", pady=(6, 0))
+        ttk.Label(param_box, text="小目标/反光强时用", style="Hint.TLabel").grid(
+            row=6, column=5, sticky="w", pady=(6, 0))
 
-        lbl_tracker = ttk.Label(param_box, text="检测算法：")
-        lbl_tracker.grid(row=7, column=0, sticky="w", pady=(6, 0))
+        # ---- 3e. 反光区排除（可选；只影响“起点识别”，不影响已在跟踪的跟随）
+        ttk.Label(param_box, text="反光区排除：").grid(row=7, column=0, sticky="w",
+                                                pady=(6, 0))
+        self.var_reflect_status = tk.StringVar(value="未标注")
+        self.lbl_reflect = ttk.Label(param_box, textvariable=self.var_reflect_status,
+                                     foreground="#b26a00")
+        self.lbl_reflect.grid(row=7, column=1, sticky="w", padx=(0, 12), pady=(6, 0))
+        self.btn_reflect_mark = ttk.Button(param_box, text="标注反光区…", width=12,
+                                           command=self._open_reflect_dialog)
+        self.btn_reflect_mark.grid(row=7, column=2, sticky="w", pady=(6, 0))
+        self.btn_reflect_clear = ttk.Button(param_box, text="清除", width=8,
+                                            state="disabled",
+                                            command=self._clear_reflect_regions)
+        self.btn_reflect_clear.grid(row=7, column=3, sticky="w", pady=(6, 0))
+        self.var_reflect = tk.BooleanVar(value=False)
+        self.chk_reflect = ttk.Checkbutton(
+            param_box, text="启用反光区排除（可选）", variable=self.var_reflect)
+        self.chk_reflect.grid(row=7, column=4, columnspan=2, sticky="w", pady=(6, 0))
+
+        # ---- 3f. 手动指定起始点（可选；这一帧就是跟踪起点）
+        ttk.Label(param_box, text="起始点：").grid(row=8, column=0, sticky="w",
+                                              pady=(6, 0))
+        self.var_start_point_status = tk.StringVar(value="未指定")
+        self.lbl_start_point = ttk.Label(param_box,
+                                         textvariable=self.var_start_point_status,
+                                         foreground="#b26a00")
+        self.lbl_start_point.grid(row=8, column=1, sticky="w", padx=(0, 12), pady=(6, 0))
+        self.btn_start_point = ttk.Button(param_box, text="选择起始帧并标点…", width=16,
+                                          command=self._choose_start_point)
+        self.btn_start_point.grid(row=8, column=2, columnspan=2, sticky="w", pady=(6, 0))
+        self.btn_start_point_clear = ttk.Button(param_box, text="清除", width=8,
+                                                state="disabled",
+                                                command=self._clear_start_point)
+        self.btn_start_point_clear.grid(row=8, column=4, sticky="w", pady=(6, 0))
+        self.var_manual_start = tk.BooleanVar(value=False)
+        self.chk_manual_start = ttk.Checkbutton(
+            param_box, text="手动指定起始点（可选）", variable=self.var_manual_start)
+        self.chk_manual_start.grid(row=8, column=5, sticky="w", pady=(6, 0))
+
+        ttk.Label(param_box, text="检测算法：").grid(row=9, column=0, sticky="w",
+                                                pady=(6, 0))
         self.var_tracker = tk.StringVar(value=TRACKER_LABELS[0])
         self.combo_tracker = ttk.Combobox(param_box, textvariable=self.var_tracker,
                                           values=list(TRACKER_LABELS),
                                           state="readonly", width=26)
-        self.combo_tracker.grid(row=7, column=1, columnspan=2, sticky="w",
+        self.combo_tracker.grid(row=9, column=1, columnspan=2, sticky="w",
                                 padx=(0, 18), pady=(6, 0))
-        lbl_tracker_hint = ttk.Label(
-            param_box,
-            text="原版=0.5.4；防瞬移=加位移限制；智能外观=按框选外观跟踪",
-            style="Hint.TLabel")
-        lbl_tracker_hint.grid(row=7, column=3, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(param_box,
+                  text="原版=0.5.4；防瞬移=加位移限制；大目标=过滤小目标；智能外观=按框选外观跟踪",
+                  style="Hint.TLabel").grid(row=9, column=3, columnspan=3, sticky="w",
+                                            pady=(6, 0))
 
         self.var_predict = tk.BooleanVar(value=True)
         self.chk_predict = ttk.Checkbutton(
             param_box, text="缺帧预测补全（按之前速度外推，减少轨迹乱跳）",
             variable=self.var_predict)
-        self.chk_predict.grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        lbl_predict_hint = ttk.Label(
-            param_box,
-            text="机器人被水波/反光遮住时用预测位置连线；预测段不计入覆盖率。",
-            style="Hint.TLabel")
-        lbl_predict_hint.grid(row=8, column=3, columnspan=3, sticky="w", pady=(6, 0))
-        # 半自动模式不显示这些自动模式专有控件（只隐藏视图，字段全部保留）
-        self._remember_auto_only(lbl_seed, lbl_seed_text, self.btn_robot_seed,
-                                 self.btn_robot_seed_clear, lbl_seed_hint,
-                                 lbl_tracker, self.combo_tracker, lbl_tracker_hint,
-                                 self.chk_predict, lbl_predict_hint)
-        row += 1
-
-        # ---- 3e. 半自动跟踪入口（仅半自动模式显示）
-        self.semi_box = ttk.LabelFrame(main, text=" 半自动跟踪（人工点选起点 · 分段跟踪） ",
-                                       padding=8)
-        self.semi_box.grid(row=row, column=0, sticky="ew", pady=(0, 8))
-        self.semi_box.columnconfigure(1, weight=1)
-        ttk.Label(self.semi_box,
-                  text="先选视频并完成池面标定，再用人工点选逐步修正轨迹（算法为经典 0.5.4）。",
-                  style="Hint.TLabel").grid(row=0, column=0, sticky="w")
-        self.btn_semi = ttk.Button(self.semi_box, text="打开半自动跟踪…", width=18,
-                                   command=self._open_semi_dialog)
-        self.btn_semi.grid(row=0, column=2, sticky="e")
+        self.chk_predict.grid(row=10, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(param_box,
+                  text="机器人被水波/反光遮住时用预测位置连线；预测段不计入覆盖率。",
+                  style="Hint.TLabel").grid(row=10, column=3, columnspan=3, sticky="w",
+                                            pady=(6, 0))
         row += 1
 
         # ---- 4. 开始/取消 + 进度
@@ -2642,7 +2349,6 @@ class PoolCoverageApp:
         # ---- 6. 历史记录
         history_box = ttk.LabelFrame(main, text=" 5. 历史记录（按住 Ctrl 选两条 → 点“对比”） ",
                                      padding=8)
-        main.rowconfigure(row, weight=1)
         history_box.grid(row=row, column=0, sticky="nsew")
         history_box.columnconfigure(0, weight=1)
         history_box.rowconfigure(1, weight=1)
@@ -2676,123 +2382,6 @@ class PoolCoverageApp:
         scrollbar.grid(row=1, column=1, sticky="ns")
         self.tree.bind("<<TreeviewSelect>>", self._on_history_selected)
         row += 1
-
-    # -------------------------------------------------- 模式（自动 / 半自动）
-    def _mode(self) -> str:
-        try:
-            value = self.var_mode.get()
-        except (tk.TclError, AttributeError):
-            value = MODE_AUTO
-        return MODE_SEMI if value == MODE_SEMI else MODE_AUTO
-
-    def _remember_auto_only(self, *widgets):
-        """记住自动模式专有控件的 grid 布局，半自动模式下整体隐藏。"""
-        for widget in widgets:
-            info = dict(widget.grid_info())
-            info.pop("in", None)
-            self._auto_only_widgets.append((widget, info))
-
-    def _set_auto_only_visible(self, visible: bool):
-        for widget, info in self._auto_only_widgets:
-            try:
-                if visible:
-                    widget.grid(**info)
-                else:
-                    widget.grid_remove()
-            except tk.TclError:
-                pass
-
-    def _apply_mode_ui(self):
-        """按当前模式调整主窗口：自动模式完全保持旧版行为。"""
-        semi = self._mode() == MODE_SEMI
-        self._set_auto_only_visible(not semi)
-        try:
-            if semi:
-                self.semi_box.grid()
-            else:
-                self.semi_box.grid_remove()
-        except tk.TclError:
-            pass
-        if self._analyzing:
-            return
-        try:
-            if semi:
-                self.btn_start.configure(state="disabled")
-                self.btn_semi.configure(state="normal")
-            else:
-                self.btn_start.configure(state="normal")
-        except tk.TclError:
-            pass
-
-    def _on_mode_changed(self):
-        self._apply_mode_ui()
-        if self._mode() == MODE_SEMI:
-            self._set_status("半自动模式：选好视频并完成标定后，点「打开半自动跟踪…」。")
-        else:
-            self._set_status("自动模式：选好视频并完成标定后，点「开始分析」。")
-
-    # -------------------------------------------------- 半自动模式
-    def _semi_target(self) -> str:
-        """目标类型 -> SemiAutoTracker 的 target（dark / bright）。"""
-        target = TARGET_MAP.get(self.var_target.get(), "auto")
-        if target == "black":
-            return "bright"
-        return "dark"
-
-    def _open_semi_dialog(self):
-        if self._analyzing:
-            return
-        if core is None:
-            messagebox.showerror("无法打开", "缺少分析核心 core.py，程序不完整。")
-            return
-        video = self.video_path
-        if not video:
-            messagebox.showinfo("请先选择视频", "请先在“1. 选择视频”里选择一个视频文件。")
-            return
-        if not os.path.isfile(video):
-            messagebox.showerror("视频不存在", "视频文件不存在：\n%s" % video)
-            return
-        if self._calib is None:
-            messagebox.showinfo("请先标定", "请先点击“打开画面标定…”完成池面标定，"
-                                          "再打开半自动跟踪。")
-            return
-        if getattr(self._calib, "shape", None) != self._current_shape():
-            messagebox.showinfo("请重新标定", "池型已更改，请重新完成池面标定。")
-            return
-        start_time, time_ok = self._validated_start_time()
-        if not time_ok:
-            messagebox.showwarning(
-                "起始时间格式不对",
-                "起始时间请按 HH:MM:SS 填写（例如 08:44:38）；\n"
-                "本次将按相对时间显示曲线横轴。")
-        speed_factor, speed_ok = self._validated_speed_factor()
-        if not speed_ok:
-            messagebox.showwarning(
-                "加速倍数不正确",
-                "加速倍数必须是大于 0 的数字（例如 1.0 或 60）；\n本次按 1.0 计算。")
-        try:
-            sensitivity = min(1.0, max(0.0, float(self.var_sensitivity.get())))
-        except (tk.TclError, ValueError):
-            sensitivity = 0.5
-        overlay_width = OVERLAY_MAP.get(self.var_overlay.get(), OVERLAY_CHOICES[0][1])
-        make_video = not bool(self.var_skip_video.get())
-        try:
-            dialog = SemiAutoDialog(
-                self.root, video, self._calib,
-                out_root=self.reports_root,
-                start_time=start_time,
-                speed_factor=speed_factor,
-                overlay_width=overlay_width,
-                make_video=make_video,
-                target=self._semi_target(),
-                sensitivity=sensitivity,
-            )
-        except Exception as exc:
-            messagebox.showerror("打开半自动跟踪失败",
-                                 "无法打开半自动跟踪窗口：\n%s" % exc)
-            return
-        self.root.wait_window(dialog)
-        self._refresh_history()
 
     # -------------------------------------------------- 输出目录 / UI 配置
     def _load_output_root(self) -> str:
@@ -2896,10 +2485,13 @@ class PoolCoverageApp:
         self.var_video.set(path)
         self._clear_calibration()
         self._reset_robot_seed()
+        self._reset_reflect_regions()
+        self._reset_start_point()
         self._update_video_info(path)
         self._set_status("已选择视频，请完成池面标定。")
 
     def _update_video_info(self, path: str):
+        self._video_size = (0, 0)
         if core is None:
             self.var_video_info.set("缺少 core.py，无法读取视频信息。")
             return
@@ -2909,11 +2501,32 @@ class PoolCoverageApp:
             frames = int(info.get("frames") or 0)
             width = int(info.get("width") or 0)
             height = int(info.get("height") or 0)
+            self._video_size = (width, height)
             duration = format_duration(frames / fps) if fps > 0 else "未知"
             self.var_video_info.set("分辨率 %d×%d　·　%.2f fps　·　共 %d 帧　·　时长 %s"
                                     % (width, height, fps, frames, duration))
         except Exception as exc:
             self.var_video_info.set("已选择视频（读取视频信息失败：%s）" % exc)
+
+    def _current_video_size(self):
+        """当前视频的 (宽, 高)；没有视频或读失败返回 (0, 0)。"""
+        try:
+            width, height = int(self._video_size[0]), int(self._video_size[1])
+        except (TypeError, ValueError, IndexError):
+            width = height = 0
+        if width > 0 and height > 0:
+            return width, height
+        if self.video_path and os.path.isfile(self.video_path) and core is not None:
+            try:
+                info = core.video_info(self.video_path)
+                width = int(info.get("width") or 0)
+                height = int(info.get("height") or 0)
+                if width > 0 and height > 0:
+                    self._video_size = (width, height)
+                    return width, height
+            except Exception:
+                pass
+        return 0, 0
 
     # -------------------------------------------------- 池型
     def _on_shape_changed(self):
@@ -2978,8 +2591,10 @@ class PoolCoverageApp:
             self._refresh_templates()
             messagebox.showinfo("模板不存在", "找不到模板“%s”。" % name)
             return
+        size = self._current_video_size()
+        target_size = size if (size[0] > 0 and size[1] > 0) else None
         try:
-            calib = core.load_template(str(record.get("path")))
+            calib = core.load_template(str(record.get("path")), target_size=target_size)
         except Exception as exc:
             messagebox.showerror("套用模板失败", "无法读取模板文件：\n%s" % exc)
             return
@@ -2990,8 +2605,16 @@ class PoolCoverageApp:
             return
         self.var_shape.set(shape)
         self._set_calibrated(calib)
-        self._set_status("已套用机位模板：%s（%s）"
-                         % (name, SHAPE_LABELS.get(shape, shape)))
+        # 模板来源分辨率与当前视频不同时，load_template 已按比例缩放标定点
+        template_size = (int(record.get("frame_w") or 0), int(record.get("frame_h") or 0))
+        scaled = (template_size[0] > 0 and template_size[1] > 0 and target_size is not None
+                  and template_size != target_size)
+        note = "，模板已按分辨率比例缩放（%d×%d → %d×%d）" % (
+            template_size[0], template_size[1], target_size[0], target_size[1]) if scaled else ""
+        self._set_status("已套用机位模板：%s（%s）%s；点“打开画面标定…”可查看/修改模板范围"
+                         % (name, SHAPE_LABELS.get(shape, shape), note))
+        self.var_template_hint.set("已套用：%s%s" % (
+            name, "（按分辨率比例缩放）" if scaled else ""))
 
     def _save_template(self):
         if self._calib is None:
@@ -3020,8 +2643,10 @@ class PoolCoverageApp:
                 return
         try:
             os.makedirs(self.templates_root, exist_ok=True)
+            width, height = self._current_video_size()
             path = core.save_template(self.templates_root, name, self._calib,
-                                      source_video=self.video_path or "")
+                                      source_video=self.video_path or "",
+                                      width=width, height=height)
         except Exception as exc:
             messagebox.showerror("保存模板失败", "无法保存模板：\n%s" % exc)
             return
@@ -3124,6 +2749,160 @@ class PoolCoverageApp:
         self._reset_robot_seed()
         self._set_status("已清除机器人框选，恢复自动检测。")
 
+    # -------------------------------------------------- 反光区排除（可选）
+    def _reset_reflect_regions(self):
+        """换视频 / 手动清除时回到「未标注」，分析不再传 exclude_polygons。"""
+        self._reflect_regions = []
+        try:
+            self.var_reflect_status.set("未标注")
+            self.btn_reflect_clear.configure(state="disabled")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _open_reflect_dialog(self):
+        if self._analyzing:
+            return
+        if core is None:
+            messagebox.showerror("无法标注", "缺少分析核心 core.py，程序不完整。")
+            return
+        if not self.video_path or not os.path.isfile(self.video_path):
+            messagebox.showinfo("请先选择视频",
+                                "请先在“1. 选择视频”里选择一个视频文件，"
+                                "再标注反光区。")
+            return
+        try:
+            frame = core.probe_frame(self.video_path)
+        except Exception as exc:
+            messagebox.showerror("读取画面失败", "无法读取视频首帧：\n%s" % exc)
+            return
+        try:
+            dialog = ReflectMarkDialog(self.root, self.video_path, frame=frame,
+                                       initial=self._reflect_regions)
+        except Exception as exc:
+            messagebox.showerror("打开反光区标注失败",
+                                 "无法显示标注画面：\n%s" % exc)
+            return
+        self.root.wait_window(dialog)
+        if dialog.result is None:      # 取消：保留原来的标注
+            return
+        self._reflect_regions = [list(poly) for poly in dialog.result]
+        count = len(self._reflect_regions)
+        if count:
+            self.var_reflect_status.set("已标注 %d 块" % count)
+            self.btn_reflect_clear.configure(state="normal")
+            self._set_status("已标注 %d 块反光区；勾选“启用反光区排除”后分析时生效。"
+                             % count)
+        else:
+            self.var_reflect_status.set("未标注")
+            self.btn_reflect_clear.configure(state="disabled")
+            self._set_status("反光区标注为空，分析按原方式识别起点。")
+
+    def _clear_reflect_regions(self):
+        if self._analyzing:
+            return
+        if not self._reflect_regions:
+            return
+        self._reset_reflect_regions()
+        self._set_status("已清除反光区标注，恢复原识别方式。")
+
+    def _analysis_exclude_polygons(self):
+        """勾选且已标注时才返回多边形列表，否则返回 None（等于不传）。"""
+        try:
+            enabled = bool(self.var_reflect.get())
+        except (tk.TclError, AttributeError):
+            enabled = False
+        if not enabled or not self._reflect_regions:
+            return None
+        polygons = []
+        for poly in self._reflect_regions:
+            try:
+                points = [[float(p[0]), float(p[1])] for p in poly]
+            except (TypeError, ValueError, IndexError):
+                continue
+            if len(points) >= 3:
+                polygons.append(points)
+        return polygons or None
+
+    # -------------------------------------------------- 手动起始点（可选）
+    def _reset_start_point(self):
+        """换视频 / 手动清除时回到「未指定」，分析不再传 start_point。"""
+        self._start_point = None
+        try:
+            self.var_start_point_status.set("未指定")
+            self.btn_start_point_clear.configure(state="disabled")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _choose_start_point(self):
+        if self._analyzing:
+            return
+        if core is None:
+            messagebox.showerror("无法标注", "缺少分析核心 core.py，程序不完整。")
+            return
+        if not self.video_path or not os.path.isfile(self.video_path):
+            messagebox.showinfo("请先选择视频",
+                                "请先在“1. 选择视频”里选择一个视频文件，"
+                                "再标注起始点。")
+            return
+        try:
+            info = core.video_info(self.video_path)
+        except Exception as exc:
+            messagebox.showerror("读取视频失败", "无法读取视频信息：\n%s" % exc)
+            return
+        try:
+            dialog = StartPointDialog(self.root, self.video_path, info=info,
+                                      initial=self._start_point)
+        except Exception as exc:
+            messagebox.showerror("打开起始点标注失败",
+                                 "无法显示标注画面：\n%s" % exc)
+            return
+        self.root.wait_window(dialog)
+        if dialog.result is None:      # 取消：保留原来的起始点
+            return
+        try:
+            self._start_point = {
+                "frame": int(dialog.result.get("frame", 0)),
+                "cx": float(dialog.result.get("cx", 0.0)),
+                "cy": float(dialog.result.get("cy", 0.0)),
+            }
+        except (TypeError, ValueError, AttributeError):
+            messagebox.showerror("起始点无效", "起始点数据不完整，请重新标注。")
+            return
+        frame_index = self._start_point["frame"]
+        self.var_start_point_status.set("已指定：第 %d 帧" % (frame_index + 1))
+        self.btn_start_point_clear.configure(state="normal")
+        if self.var_manual_start.get():
+            self._set_status("已指定起始点（第 %d 帧），分析将从这一帧开始跟踪。" % (frame_index + 1))
+        else:
+            self._set_status("已指定起始点（第 %d 帧）；勾选“手动指定起始点（可选）”"
+                             "后分析时才生效。" % (frame_index + 1))
+
+    def _clear_start_point(self):
+        if self._analyzing:
+            return
+        if self._start_point is None:
+            return
+        self._reset_start_point()
+        self._set_status("已清除手动起始点，恢复自动识别起点。")
+
+    def _analysis_start_point(self):
+        """勾选且已指定时才返回 {"frame","cx","cy"}，否则返回 None（等于不传）。"""
+        try:
+            enabled = bool(self.var_manual_start.get())
+        except (tk.TclError, AttributeError):
+            enabled = False
+        if not enabled or not self._start_point:
+            return None
+        try:
+            frame_index = int(self._start_point.get("frame", 0))
+            cx = float(self._start_point.get("cx", 0.0))
+            cy = float(self._start_point.get("cy", 0.0))
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if frame_index < 0 or (cx <= 0 and cy <= 0):
+            return None
+        return {"frame": frame_index, "cx": cx, "cy": cy}
+
     # -------------------------------------------------- 真实时间参数校验
     def _validated_start_time(self):
         """返回 (start_time, ok)。空串表示按相对时间；非法时也给默认空串。"""
@@ -3195,6 +2974,14 @@ class PoolCoverageApp:
             sensitivity = 0.5
         overlay_width = OVERLAY_MAP.get(self.var_overlay.get(), OVERLAY_CHOICES[0][1])
         make_video = not bool(self.var_skip_video.get())
+        exclude_polygons = self._analysis_exclude_polygons()
+        start_point = self._analysis_start_point()
+        if self.var_manual_start.get() and start_point is None:
+            messagebox.showinfo(
+                "请先标出起始点",
+                "已勾选「手动指定起始点（可选）」，请先点「选择起始帧并标点…」"
+                "在机器人清晰的画面帧上点出机器人位置。")
+            return
         seed = None
         if self._robot_seed:
             try:
@@ -3248,7 +3035,7 @@ class PoolCoverageApp:
             target=self._worker_run,
             args=(video, self._calib, out_dir, target, sensitivity,
                   start_time, speed_factor, overlay_width, make_video, seed, tracker,
-                  predict, anti_jump),
+                  predict, anti_jump, exclude_polygons, start_point),
             name="PoolCoverageAnalyze",
             daemon=True,
         )
@@ -3258,15 +3045,25 @@ class PoolCoverageApp:
         self._schedule_poll()
 
     def _make_out_dir(self, video: str) -> str:
-        return make_out_dir(self.reports_root, video)
+        os.makedirs(self.reports_root, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(video))[0]
+        stem = re.sub(r'[\\/:*?"<>|\s]+', "_", stem).strip("._")[:40] or "video"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        base = os.path.join(self.reports_root, "%s_%s" % (stamp, stem))
+        out_dir = base
+        index = 2
+        while os.path.isdir(out_dir):
+            out_dir = "%s_%d" % (base, index)
+            index += 1
+        os.makedirs(out_dir, exist_ok=True)
+        return out_dir
 
     def _worker_run(self, video, calib, out_dir, target, sensitivity,
                     start_time, speed_factor, overlay_width, make_video, seed, tracker,
-                    predict, anti_jump):
+                    predict, anti_jump, exclude_polygons=None, start_point=None):
         """后台线程：只调用 core，不碰任何 Tk 控件，全部结果走 queue。"""
         try:
-            result = core.analyze(
-                video, calib, out_dir,
+            kwargs = dict(
                 target=target,
                 sensitivity=sensitivity,
                 progress=lambda frac, msg: self._queue.put(("progress", frac, msg)),
@@ -3280,6 +3077,13 @@ class PoolCoverageApp:
                 predict=predict,
                 anti_jump=anti_jump,
             )
+            # 反光区排除：仅在勾选且已标注时传，其它情况完全不出现这个参数
+            if exclude_polygons:
+                kwargs["exclude_polygons"] = exclude_polygons
+            # 手动起始点：仅在勾选且已指定时传，其它情况完全不出现这个参数
+            if start_point:
+                kwargs["start_point"] = start_point
+            result = core.analyze(video, calib, out_dir, **kwargs)
             self._queue.put(("result", result))
         except BaseException as exc:  # noqa: BLE001 - 线程里必须兜住一切
             cancel_cls = getattr(core, "CancelledError", None)
@@ -3420,12 +3224,21 @@ class PoolCoverageApp:
         for widget in (self.btn_browse, self.rb_rect, self.rb_ellipse, self.rb_poly,
                        self.btn_calibrate, self.btn_start,
                        self.btn_choose_out, self.btn_reset_out, self.chk_skip_video,
-                       self.btn_robot_seed) + tuple(self.rb_mode_widgets):
+                       self.btn_robot_seed, self.btn_reflect_mark, self.chk_reflect,
+                       self.btn_start_point, self.chk_manual_start):
             widget.configure(state=state)
         if analyzing or self._robot_seed is None:
             self.btn_robot_seed_clear.configure(state="disabled")
         else:
             self.btn_robot_seed_clear.configure(state="normal")
+        if analyzing or not self._reflect_regions:
+            self.btn_reflect_clear.configure(state="disabled")
+        else:
+            self.btn_reflect_clear.configure(state="normal")
+        if analyzing or self._start_point is None:
+            self.btn_start_point_clear.configure(state="disabled")
+        else:
+            self.btn_start_point_clear.configure(state="normal")
         for widget in (self.btn_tpl_apply, self.btn_tpl_save, self.btn_tpl_delete):
             widget.configure(state=state)
         self.combo_template.configure(state="disabled" if analyzing else "readonly")
@@ -3440,11 +3253,6 @@ class PoolCoverageApp:
         self.ent_start_time.configure(state=state)
         self.ent_speed.configure(state=state)
         self.btn_cancel.configure(state="normal" if analyzing else "disabled")
-        try:
-            self.btn_semi.configure(state=state)
-        except tk.TclError:
-            pass
-        self._apply_mode_ui()
 
     def _cancel_analysis(self):
         if not self._analyzing:

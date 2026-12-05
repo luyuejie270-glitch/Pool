@@ -22,7 +22,7 @@ try:
 except Exception:  # pragma: no cover
     Image = ImageDraw = ImageFont = None
 
-VERSION = "1.0.0"
+VERSION = "1.3.0"
 SHAPE_RECT = "rect"
 SHAPE_ELLIPSE = "ellipse"
 SHAPE_POLY = "poly"
@@ -971,7 +971,8 @@ def _template_track(video_path, seed, n_frames, fps, pool_mask, progress, cancel
 
 
 def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area,
-                    kern, thr, target, progress, cancel, predict=True, anti_jump=False):
+                    kern, thr, target, progress, cancel, predict=True, anti_jump=False,
+                    min_target_px=0, exclude_mask=None, start_point=None):
     """0.5.4 经典检测：降采样 + 单目标跟踪（尺寸先验 + 预测门限）。"""
     det_scale = 0.5 if max(vw, vh) >= 1600 else 1.0
     stride = 2 if (fps >= 25 and n_frames >= 600) else 1
@@ -1042,7 +1043,7 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
         LOST_WAIT = 20         # 丢失多少个采样帧后才允许远处重新捕获
         pending = None         # 丢失期间的“候选重捕位置”，需要连续命中才确认
         for k in range(n_frames):
-            if stride > 1 and (k % stride):
+            if stride > 1 and (k % stride) and not (start_frame >= 0 and k == start_frame):
                 if not cap2.grab():
                     break
                 if k % 30 == 0:
@@ -1052,6 +1053,18 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
             ok, frame = cap2.read()
             if not ok:
                 break
+            if start_frame >= 0 and k < start_frame:
+                continue
+            if start_frame >= 0 and k == start_frame and start_box is not None:
+                _bx, _by, _bw, _bh = start_box
+                d0 = {"cx": _bx, "cy": _by, "w": _bw, "h": _bh, "area": _bw * _bh}
+                dets_local[k] = d0
+                st = {"x": _bx, "y": _by, "vx": 0.0, "vy": 0.0,
+                      "w": _bw, "h": _bh, "area": _bw * _bh}
+                size_ref.append(_bw * _bh)
+                cnt += 1; misses = 0; lost = 0; pred_streak = 0
+                last_pos = (_bx, _by)
+                continue
             if det_scale != 1.0:
                 frame = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
             if mode in ("white", "black"):
@@ -1072,6 +1085,17 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
                     c["w"] *= inv; c["h"] *= inv
                     c["area"] *= inv * inv
                     c["_dia"] = math.sqrt(max(1.0, c["w"] * c["h"]))
+            if min_target_px > 0 and cands:
+                # 大目标过滤：太小的目标（树叶/杂物/反光点）不作为机器人候选
+                cands = [c for c in cands
+                         if min(c["w"], c["h"]) >= min_target_px]
+            if exclude_mask is not None and cands and st is None:
+                # 反光区排除：没在跟踪时，反光区里的候选不作为“机器人起点”；
+                # 一旦已在跟踪，机器人经过反光区仍可正常跟随
+                _h, _w = exclude_mask.shape[:2]
+                cands = [c for c in cands
+                         if not (0 <= int(c["cy"]) < _h and 0 <= int(c["cx"]) < _w
+                                 and exclude_mask[int(c["cy"]), int(c["cx"])] > 0)]
             prev = None
             pred = None
             if st is not None:
@@ -1155,6 +1179,44 @@ def _detect_classic(video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area
         return dets_local, cnt, jump_rejected
 
     _jr = 0
+    start_frame = -1
+    start_box = None
+    if start_point:
+        try:
+            _sf = int(start_point.get("frame", 0))
+            _scx = float(start_point.get("cx", 0.0))
+            _scy = float(start_point.get("cy", 0.0))
+            start_frame = max(0, min(_sf, n_frames - 1))
+            _sw = _sh = None
+            cap_sp = cv2.VideoCapture(video_path)
+            cap_sp.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+            ok_sp, fr_sp = cap_sp.read()
+            cap_sp.release()
+            if ok_sp and fr_sp is not None:
+                if det_scale != 1.0:
+                    fr_sp = cv2.resize(fr_sp, (dw, dh), interpolation=cv2.INTER_AREA)
+                g_sp = cv2.cvtColor(fr_sp, cv2.COLOR_BGR2GRAY)
+                _inv = 1.0 / det_scale
+                _rad = 0.12 * math.hypot(vw, vh)
+                _modes = ["dark", "bright"]
+                for _md in _modes:
+                    _cs = _detect_candidates(g_sp, bg_gray, roi_det, _md, thr, pool_area_det,
+                                             kern_det, amin_floor=80, keep_mask=keep_mask)
+                    _near = [c for c in _cs
+                             if math.hypot(c["cx"] * _inv - _scx, c["cy"] * _inv - _scy) <= _rad]
+                    if _near:
+                        _c0 = min(_near, key=lambda c: math.hypot(c["cx"] * _inv - _scx,
+                                                                  c["cy"] * _inv - _scy))
+                        _sw, _sh = _c0["w"] * _inv, _c0["h"] * _inv
+                        break
+            if not _sw:
+                _side = (math.sqrt(max(1.0, float(size_hint))) if size_hint
+                         else 0.055 * min(vw, vh))
+                _sw = _sh = max(8.0, float(_side))
+            start_box = (_scx, _scy, float(_sw), float(_sh))
+        except Exception:
+            start_frame, start_box = -1, None
+
     shell_mode = target in ("white", "black", "white_shell", "black_shell")
     size_hint = None
     if not shell_mode:
@@ -2003,7 +2065,8 @@ class SemiAutoTracker:
 def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
             progress=None, cancel=None, overlay_width=1280, make_video=True,
             start_time=None, speed_factor=1.0, seed=None, tracker="classic", predict=True,
-            anti_jump=False, dets_override=None):
+            anti_jump=False, dets_override=None, min_target_px=None, exclude_polygons=None,
+            start_point=None):
     if target not in ("auto", "dark", "bright", "white", "black", "white_shell", "black_shell"):
         raise ValueError("未知目标类型：%s" % target)
     if not os.path.isfile(video_path):
@@ -2051,6 +2114,21 @@ def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
 
     det_scale = 0.5 if max(vw, vh) >= 2560 else 1.0
     stride = 2 if n_frames >= 1500 else 1
+    exclude_mask = None
+    try:
+        if exclude_polygons:
+            exclude_mask = np.zeros((vh, vw), np.uint8)
+            for poly in exclude_polygons:
+                pts = np.array(poly, dtype=np.int32).reshape(-1, 1, 2)
+                if len(pts) >= 3:
+                    cv2.fillPoly(exclude_mask, [pts], 255)
+    except Exception:
+        exclude_mask = None
+    if tracker == "classic_big" and min_target_px is None:
+        # 大目标过滤：阈值按画面尺寸取 5%（720p≈36px，1080p≈54px），比截图绿框大不少
+        min_target_px = max(16, int(round(0.05 * min(vw, vh))))
+    if min_target_px is None:
+        min_target_px = 0
     if dets_override is not None:
         # 半自动模式：直接用人工确认过的轨迹，跳过自动检测
         dets = [None] * n_frames
@@ -2092,16 +2170,24 @@ def analyze(video_path, calib, out_dir, *, target="auto", sensitivity=0.5,
         warnings.append("已使用手动框选模板跟踪（第 %d 帧框选）。" % int(seed.get("frame", 0)))
         if detected < 5:
             raise RuntimeError("模板跟踪没有跟上机器人：请重新框选（框住机器人本体、选机器人清晰的一帧）。")
-    elif tracker == "classic":
+    elif tracker in ("classic", "classic_big"):
         warnings = []
         if start_time and start_sec is None:
             warnings.append("起始时间格式不正确（应为 HH:MM:SS），曲线图按相对时间显示。")
         dets, detected, det_scale, stride, _w = _detect_classic(
             video_path, vw, vh, fps, n_frames, pool_mask, roi, pool_area, kern, thr,
-            target, progress, cancel, predict=predict, anti_jump=anti_jump)
+            target, progress, cancel, predict=predict, anti_jump=anti_jump,
+            min_target_px=min_target_px, exclude_mask=exclude_mask, start_point=start_point)
         warnings.extend(_w)
         if anti_jump:
             warnings.append("已启用防瞬移限制（单帧位移上限 + 丢失期重捕限制）。")
+        if min_target_px > 0:
+            warnings.append("已启用大目标过滤：小于 %d 像素的目标不作为机器人。" % int(min_target_px))
+        if exclude_mask is not None:
+            warnings.append("已启用反光区排除：反光区域不会被当作机器人起点（机器人经过时仍可跟随）。")
+        if start_point:
+            warnings.append("已从第 %d 帧手动起始点开始跟踪（该帧之前的帧不计入覆盖率）。"
+                            % int(start_point.get("frame", 0)))
         if predict and any(d is not None and d.get("pred") for d in dets):
             warnings.append("已启用缺帧预测：识别不清时按之前速度外推（预测段不计入覆盖率）。")
         if detected < 5:
@@ -2298,7 +2384,7 @@ def _safe_template_name(name):
     return name[:60] or "template"
 
 
-def save_template(templates_dir, name, calib, source_video=""):
+def save_template(templates_dir, name, calib, source_video="", width=0, height=0):
     """把当前标定保存为机位模板，返回 json 路径"""
     if not isinstance(calib, Calibration):
         raise RuntimeError("没有可保存的标定")
@@ -2311,6 +2397,8 @@ def save_template(templates_dir, name, calib, source_video=""):
         "shape": calib.shape,
         "points": [[float(x), float(y)] for x, y in calib.points],
         "source_video": str(source_video or ""),
+        "frame_w": int(width or 0),
+        "frame_h": int(height or 0),
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     with open(path, "w", encoding="utf-8") as f:
@@ -2340,6 +2428,8 @@ def list_templates(templates_dir):
                 "shape": shape,
                 "points": [[float(p[0]), float(p[1])] for p in pts],
                 "source_video": d.get("source_video", ""),
+                "frame_w": int(d.get("frame_w") or 0),
+                "frame_h": int(d.get("frame_h") or 0),
                 "created": d.get("created", ""),
                 "mtime": os.path.getmtime(path),
             })
@@ -2349,8 +2439,10 @@ def list_templates(templates_dir):
     return out
 
 
-def load_template(path):
-    """读取机位模板，返回 Calibration"""
+def load_template(path, target_size=None):
+    """读取机位模板，返回 Calibration。
+    target_size=(w, h) 时，如果模板记录了来源分辨率且与目标不同，会把标定点等比缩放，
+    这样换分辨率不同的视频套用模板也能对得上。"""
     with open(path, "r", encoding="utf-8") as f:
         d = json.load(f)
     shape = d.get("shape")
@@ -2359,7 +2451,17 @@ def load_template(path):
         raise RuntimeError("模板格式不正确：未知池型")
     if len(pts) < (4 if shape == SHAPE_RECT else 3):
         raise RuntimeError("模板格式不正确：标定点不足")
-    return Calibration(shape, [[float(p[0]), float(p[1])] for p in pts])
+    scale_x = scale_y = 1.0
+    try:
+        tw = int(d.get("frame_w") or 0); th = int(d.get("frame_h") or 0)
+        if target_size and tw > 0 and th > 0:
+            tgw, tgh = int(target_size[0]), int(target_size[1])
+            if (tgw, tgh) != (tw, th):
+                scale_x = tgw / float(tw); scale_y = tgh / float(th)
+    except Exception:
+        scale_x = scale_y = 1.0
+    return Calibration(shape, [[float(p[0]) * scale_x, float(p[1]) * scale_y]
+                               for p in pts])
 
 
 # ---------------------------------------------------------------- 历史
